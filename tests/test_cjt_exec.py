@@ -144,6 +144,13 @@ class Env:
             remote_shell = "sh"
             mac_sandbox = {"true" if sandbox else "false"}
             poll_seconds = 0.05
+            [[hold]]
+            program = "tool"
+            sub = ["build", "update"]
+            [[hold]]
+            program = "loop.sh"
+            [[hold]]
+            stop = ["tool", "node"]
             """))
         self.ssh_log = os.path.join(r, "ssh.log")
         self.guard_log = os.path.join(r, "guard.log")
@@ -233,6 +240,23 @@ class TestChecks(unittest.TestCase):
                 with self.assertRaises(X.Refused):
                     X.check_read(cmd)
 
+    def test_holds(self):
+        h = X.Holds([{"program": "tool", "sub": ["build", "update"]}, {"program": "loop.sh"},
+                     {"stop": ["tool", "node"]}])
+        held = ["tool build x", "tool --chain a update", "nice -n 19 tool build", "./loop.sh", "bin/loop.sh -v",
+                "bash -c 'tool update'", "echo a && tool build", "pkill -u me tool-x", "kill $(pgrep node)",
+                "tmux kill-session -t tool-1", "screen -S node-a -X quit", "find . -exec tool build {} +"]
+        free = ["tool info 1", "tool explain x", "loop.shx", "tmux kill-session -t other", "pkill -u me sleep",
+                "tmux ls", "grep tool log.txt", "tail -f node.log"]
+        for cmd in held:
+            with self.subTest(held=cmd):
+                with self.assertRaises(X.Refused) as cm:
+                    X.check_run(cmd, holds=h)
+                self.assertEqual(cm.exception.rule, "hold")
+        for cmd in free:
+            with self.subTest(free=cmd):
+                X.check_run(cmd, holds=h)
+
     def test_durations(self):
         self.assertEqual([X.parse_duration(t) for t in ("90", "90s", "10m", "30min", "2h", "1 h")],
                          [90, 90, 600, 1800, 7200, 3600])
@@ -288,6 +312,13 @@ class TestBridge(unittest.TestCase):
         self.assertIn("grant", err)
         code, _, err = self.e.client(self.e.w1, "srv1", "ls")
         self.assertEqual(code, 126)
+
+    def test_held_command_goes_to_the_owner(self):
+        code, _, err = self.e.client(self.e.w2, "-n", "srv1", "tool build all")
+        self.assertEqual(code, 76, err)
+        self.assertIn("hold", err)
+        self.assertFalse(os.path.exists(self.e.ssh_log))          # nothing reached the server
+        self.assertTrue(any("PENDING hold" in l for l in self.e.log_lines()))
 
     def test_refused_goes_to_the_owner_and_runs_once_approved(self):
         victim = os.path.join(self.e.w2, "old.txt")
