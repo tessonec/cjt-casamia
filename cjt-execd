@@ -502,13 +502,23 @@ class Bridge:
                 if w is not None and not (isinstance(w, list) and all(isinstance(x, str) for x in w)):
                     raise ValueError(f"hosts.{name}.wrapper must be a list of strings")
                 lim = h.get("limits") or {}
+                aliases = h.get("aliases") or []
+                if not (isinstance(aliases, list) and all(isinstance(x, str) for x in aliases)):
+                    raise ValueError(f"hosts.{name}.aliases must be a list of strings")
                 hosts[name] = {
+                    "name": name,
+                    "aliases": aliases,
                     "ssh": h.get("ssh") or name,
                     "wrapper": w or [],
                     "enabled": h.get("enabled", True) is not False,
                     "time_cap": parse_duration(lim["time_cap"]) if lim.get("time_cap") else None,
                     "concurrent": int(lim.get("concurrent") or 0),
                 }
+            for name, h in list(hosts.items()):           # every other name of a server finds the same section
+                for a in h["aliases"]:
+                    if a in hosts and hosts[a]["name"] != name:
+                        raise ValueError(f"host name {a!r} belongs to two sections")
+                    hosts[a] = h
         except (OSError, ValueError, KeyError, tomllib.TOMLDecodeError) as e:
             hosts, err = {}, f"remote.toml refused: {e}"
             self.log(now_iso(), None, None, None, "remote.toml", "ERROR", "-", err)
@@ -517,13 +527,13 @@ class Bridge:
 
     def host_info(self, host, mode):
         if host == "mac":
-            return {"local": True, "wrapper": [], "time_cap": None, "concurrent": 0}
+            return {"local": True, "name": "mac", "wrapper": [], "time_cap": None, "concurrent": 0}
         hosts, err = self.remote_hosts()
         h = hosts.get(host)
         if h is None:
             if mode == "run":
                 raise Refused("host", err or f"{host} has no section in remote.toml, so no wrapper: read only")
-            return {"local": False, "ssh": host, "wrapper": [], "time_cap": None, "concurrent": 0}
+            return {"local": False, "name": host, "ssh": host, "wrapper": [], "time_cap": None, "concurrent": 0}
         if not h["enabled"]:
             raise Refused("host", f"{host} is switched off in remote.toml (enabled = false)")
         if mode == "run" and not h["wrapper"]:
@@ -727,7 +737,7 @@ class Bridge:
         argv, local_cwd = self.build(h, mode, cmd, argv_read, cwd, sp.folder, session)
         out_path = os.path.join(self.log_dir, "out", rid + ".out")
         err_path = os.path.join(self.log_dir, "out", rid + ".err")
-        with self.sem(host, h["concurrent"]):
+        with self.sem(h["name"], h["concurrent"]):     # one limit per server, whatever name was used
             code, status = self.execute(argv, local_cwd, data, timeout, out_path, err_path)
         with open(out_path, "rb") as f:
             out = f.read(LIMITS["out_file"] + 1 if out_name else LIMITS["out"] + 1)
