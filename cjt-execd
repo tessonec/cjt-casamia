@@ -1,0 +1,992 @@
+#!/usr/bin/env python3
+"""cjt-execd: the cjt-exec bridge.
+
+Workers leave requests in their own folder (<folder>/.cjt-exec/out/); this bridge runs outside every
+sandbox as the Mac's user, and for each request:
+  1. finds out who is calling, from the folder (the checker's `owner <path>`), never from the worker;
+  2. checks the grant (`may-exec <worker> <host> run|read`);
+  3. checks the refusals (deleting, privilege, pushing, sending, keys, services, background jobs);
+  4. runs the command: locally for `mac` (under sandbox-exec), or over ssh with the Mac's keys and aliases,
+     through the host's wrapper from remote.toml;
+  5. logs one line, and writes the answer back to <folder>/.cjt-exec/in/.
+Refused commands go to a person (a Milestones request); an approval file lets the bridge run that exact
+command once.
+
+Every path comes from the config file (TOML, --config or $CJT_EXEC_CONFIG); nothing private is in this file.
+Needs Python 3.11+ (tomllib). Standard library only.
+
+  cjt-execd --config FILE            serve (launchd keeps it running)
+  cjt-execd --config FILE --once     handle what is waiting, then exit (tests)
+  cjt-execd --config FILE --check    read the config and remote.toml, print what was understood, exit
+  cjt-execd --config FILE --print-plist   print the launchd agent for this config
+"""
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("cjt-execd needs Python 3.11 or newer (tomllib); run it with Homebrew's python3")
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import stat
+import subprocess
+import threading
+import time
+import tomllib
+
+MB = 1024 * 1024
+LIMITS = {"req": 4096, "cmd": 64 * 1024, "stdin": 20 * MB, "out": 1 * MB, "out_file": 50 * MB, "err": 1 * MB}
+RID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,10}-[0-9a-f]{4,16}$")
+HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
+WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,80}$")
+OUTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+REMOTE_FORMAT = "bdlt-remote/1"
+EXIT_TIMEOUT, EXIT_BRIDGE, EXIT_REFUSED, EXIT_PENDING = 124, 125, 126, 76
+
+
+class Refused(Exception):
+    def __init__(self, rule, why):
+        super().__init__(f"{rule}: {why}")
+        self.rule, self.why = rule, why
+
+
+class Unsafe(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- durations
+
+def parse_duration(text):
+    m = re.fullmatch(r"\s*(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|hour|hours)?\s*", str(text))
+    if not m:
+        raise ValueError(f"not a duration: {text!r}")
+    n, unit = int(m.group(1)), (m.group(2) or "s")
+    return n * (3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1)
+
+
+# ---------------------------------------------------------------- command checks
+
+PUNCT = set(";&|()<>")
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+PREFIXES = {"env", "nice", "ionice", "stdbuf", "time", "command", "builtin", "exec", "caffeinate",
+            "chrt", "taskset", "timeout", "xargs"}
+DELETE = {"rm", "rmdir", "unlink", "shred", "truncate", "srm", "wipe"}
+PRIVILEGE = {"sudo", "su", "doas", "pkexec", "runuser"}
+SEND = {"mail", "mailx", "sendmail", "msmtp", "mutt", "osascript", "nc", "ncat", "netcat", "socat", "telnet"}
+BACKGROUND = {"nohup", "setsid", "disown"}
+SYSTEMD_CHANGE = {"start", "stop", "restart", "reload", "enable", "disable", "mask", "unmask", "kill",
+                  "try-restart", "reload-or-restart", "edit", "set-property", "daemon-reload"}
+KEYS_RE = re.compile(r"(^|[/~=:])\.ssh(/|$)|Library/Keychains")
+GIT_OPT_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+
+
+def lex(cmd):
+    """Tokens of a shell command, operators as separate tokens. Newlines count as ';'."""
+    lx = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=";&|()<>")
+    lx.whitespace_split = True
+    lx.commenters = ""
+    try:
+        return list(lx)
+    except ValueError as e:
+        raise Refused("unreadable", f"cannot read the command ({e})")
+
+
+def is_op(tok):
+    return bool(tok) and set(tok) <= PUNCT
+
+
+def segments(tokens):
+    """Split tokens into simple commands; drop redirections and their targets."""
+    segs, cur, skip = [], [], False
+    for t in tokens:
+        if skip:
+            skip = False
+            continue
+        if is_op(t):
+            if "<" in t or ">" in t:
+                skip = True           # the next token is a file name, not a command
+                continue
+            if t in ("&", ";&", "&;"):
+                raise Refused("background", "a trailing '&' (use cjt-exec -d for long jobs)")
+            if cur:
+                segs.append(cur)
+            cur = []
+            continue
+        cur.append(t)
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def strip_prefixes(words):
+    words = list(words)
+    while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
+        words.pop(0)
+    while words:
+        name = os.path.basename(words[0])
+        if name in BACKGROUND:
+            raise Refused("background", f"'{name}' (use cjt-exec -d for long jobs)")
+        if name in PRIVILEGE:
+            raise Refused("privilege", f"'{name}'")
+        if name not in PREFIXES:
+            break
+        words.pop(0)
+        while words and (words[0].startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])
+                         or re.fullmatch(r"-?\d+(\.\d+)?[smhd]?", words[0])):
+            words.pop(0)
+    return words
+
+
+def git_sub(args):
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in GIT_OPT_WITH_VALUE:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return a, args[i + 1:]
+    return "", []
+
+
+def is_remote_path(a):
+    return not a.startswith("-") and re.match(r"^[^/\s]*[^/\s:]:", a) is not None
+
+
+def check_segment(words, depth):
+    words = strip_prefixes(words)
+    if not words:
+        return
+    name, args = os.path.basename(words[0]), words[1:]
+    if name in DELETE:
+        raise Refused("delete", f"'{name}'")
+    if name == "find":
+        if "-delete" in args:
+            raise Refused("delete", "'find -delete'")
+        for i, a in enumerate(args):
+            if a in ("-exec", "-execdir", "-ok", "-okdir"):
+                sub = []
+                for b in args[i + 1:]:
+                    if b in (";", "+", "\\;"):
+                        break
+                    sub.append(b)
+                check_segment(sub, depth + 1)
+    if name == "git":
+        sub, rest = git_sub(args)
+        if sub == "push":
+            raise Refused("push", "'git push'")
+        if sub == "clean":
+            raise Refused("delete", "'git clean'")
+        if sub == "reset" and "--hard" in rest:
+            raise Refused("delete", "'git reset --hard'")
+        if sub == "branch" and any(a in ("-d", "-D", "--delete") for a in rest):
+            raise Refused("delete", "'git branch -d'")
+        if sub == "stash" and rest[:1] in (["drop"], ["clear"]):
+            raise Refused("delete", f"'git stash {rest[0]}'")
+    if name == "rsync":
+        if any(a.startswith("--delete") or a.startswith("--remove-source") for a in args):
+            raise Refused("delete", "'rsync --delete'")
+        if any(is_remote_path(a) for a in args):
+            raise Refused("push", "'rsync' to another host")
+    if name in ("scp", "sftp"):
+        raise Refused("push", f"'{name}'")
+    if name == "dd" and any(a.startswith("of=") for a in args):
+        raise Refused("delete", "'dd of=' (overwrites)")
+    if name in ("gh", "glab") and args[:1] and args[0] in ("release", "pr", "mr", "repo", "gist", "api"):
+        raise Refused("push", f"'{name} {args[0]}'")
+    if name in ("docker", "podman") and "push" in args[:2]:
+        raise Refused("push", f"'{name} push'")
+    if (name in ("npm", "pnpm", "yarn") and "publish" in args) or (name == "twine" and "upload" in args) \
+            or (name == "cargo" and "publish" in args) or (name == "gem" and "push" in args):
+        raise Refused("push", f"'{name}' publish")
+    if name in SEND:
+        raise Refused("send", f"'{name}'")
+    if name == "curl":
+        for i, a in enumerate(args):
+            if a in ("-d", "-F", "-T") or a.startswith(("--data", "--form", "--upload-file", "--json", "-d", "-F", "-T")):
+                raise Refused("send", "'curl' sending data")
+            meth = args[i + 1] if a in ("-X", "--request") and i + 1 < len(args) else \
+                a[2:] if a.startswith("-X") else a.split("=", 1)[1] if a.startswith("--request=") else ""
+            if meth.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+                raise Refused("send", f"'curl -X {meth.upper()}'")
+    if name == "wget" and any(a.startswith(("--post-data", "--post-file", "--method", "--body-data", "--body-file"))
+                              for a in args):
+        raise Refused("send", "'wget' sending data")
+    if name == "ssh":
+        raise Refused("keys", "'ssh' onward from the host")
+    if name in ("security", "launchctl"):
+        raise Refused("mac", f"'{name}'")
+    if name == "defaults" and args[:1] and args[0] in ("write", "delete", "import"):
+        raise Refused("mac", f"'defaults {args[0]}'")
+    if name == "crontab":
+        raise Refused("service", "'crontab' (no crontab changes without the owner)")
+    if name in ("systemctl", "service") and any(a in SYSTEMD_CHANGE for a in args):
+        raise Refused("service", f"'{name}' change")
+    if name == "killall":
+        raise Refused("kill", "'killall'")
+    if name == "pkill" and any(a == "-f" or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", a) for a in args):
+        raise Refused("kill", "'pkill -f'")
+    if name == "eval":
+        raise Refused("hidden", "'eval' (write the command itself)")
+    if name in SHELLS:
+        for i, a in enumerate(args):
+            if re.fullmatch(r"-[a-z]*c[a-z]*", a) and i + 1 < len(args):
+                check_run(args[i + 1], depth + 1)
+                break
+
+
+def check_keys(tokens):
+    for t in tokens:
+        if KEYS_RE.search(t):
+            raise Refused("keys", "a path under ~/.ssh or Library/Keychains")
+
+
+def check_run(cmd, depth=0):
+    """Raise Refused if a run-mode command falls under a refusal rule."""
+    if depth > 4:
+        raise Refused("hidden", "too many nested shells")
+    if "`" in cmd:
+        raise Refused("hidden", "backticks (write $(...) instead)")
+    tokens = lex(cmd)
+    check_keys(tokens)
+    for seg in segments(tokens):
+        check_segment(seg, depth)
+
+
+READ_SIMPLE = {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "df", "du", "ps", "uptime", "free",
+               "stat", "file", "pwd", "whoami", "id", "hostname", "uname", "nproc", "date", "echo", "lscpu"}
+FIND_BAD = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+GIT_READ = {"status", "log", "diff", "show"}
+
+
+def check_read(cmd):
+    """Return argv for a read-mode command (run without a shell), or raise Refused."""
+    tokens = lex(cmd)
+    if not tokens:
+        raise Refused("read", "empty command")
+    if any(is_op(t) for t in tokens):
+        raise Refused("read", "read mode runs one command without a shell: no ; | & > < ( )")
+    check_keys(tokens)
+    name, args = tokens[0], tokens[1:]
+    if "/" in name:
+        raise Refused("read", "give the command by name, not by path")
+    if name in READ_SIMPLE:
+        pass
+    elif name == "find":
+        if any(a in FIND_BAD for a in args):
+            raise Refused("read", "find may not run, delete or write files in read mode")
+    elif name == "git":
+        if not args or args[0] not in GIT_READ:
+            raise Refused("read", "git in read mode: status, log, diff or show, with no option before them")
+        if any(a.startswith(("--output", "--ext-diff", "--textconv", "-c")) for a in args[1:]):
+            raise Refused("read", "git option not allowed in read mode")
+    elif name == "tmux":
+        if args not in (["ls"], ["list-sessions"]):
+            raise Refused("read", "tmux in read mode: only 'tmux ls'")
+    elif name == "nvidia-smi":
+        ok = re.compile(r"^(-q|-L|--list-gpus|-i|\d+|--query-gpu=.*|--query-compute-apps=.*|--format=.*|-d|[A-Z_,]+)$")
+        if not all(ok.match(a) for a in args):
+            raise Refused("read", "nvidia-smi in read mode: queries only")
+    else:
+        raise Refused("read", f"'{name}' is not a read-only command (this grant is read-only)")
+    return tokens
+
+
+# ---------------------------------------------------------------- safe file access in worker folders
+
+def open_dir(path, dir_fd=None):
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+
+
+def read_at(dfd, name, limit):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Unsafe(f"{name} is not a plain file")
+        if st.st_nlink > 1:
+            raise Unsafe(f"{name} has more than one link")
+        if st.st_uid != os.getuid():
+            raise Unsafe(f"{name} belongs to another user")
+        if st.st_size > limit:
+            raise Unsafe(f"{name} is larger than {limit // MB or limit} {'MB' if limit >= MB else 'bytes'}")
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, MB)
+            if not b:
+                break
+            total += len(b)
+            if total > limit:
+                raise Unsafe(f"{name} is too large")
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_at(dfd, name, data):
+    tmp = f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+    finally:
+        os.close(fd)
+    os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
+def exists_at(dfd, name):
+    try:
+        os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+class Spool:
+    """A worker folder's .cjt-exec/, opened without following any link."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.out_path = os.path.join(folder, ".cjt-exec", "out")
+        self.fds = []
+        try:
+            f = self._keep(open_dir(folder))
+            s = self._keep(open_dir(".cjt-exec", f))
+            self.out = self._keep(open_dir("out", s))
+            self.inn = self._keep(open_dir("in", s))
+        except OSError as e:
+            self.close()
+            raise Unsafe(f"{folder}: .cjt-exec is not a plain folder ({e.strerror})")
+
+    def _keep(self, fd):
+        self.fds.append(fd)
+        return fd
+
+    def close(self):
+        for fd in self.fds:
+            os.close(fd)
+        self.fds = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+# ---------------------------------------------------------------- the bridge
+
+def expand(p):
+    p = os.path.expanduser(str(p))
+    hits = sorted(glob.glob(p)) if any(c in p for c in "*?[") else []
+    return hits[0] if hits else p
+
+
+def now_iso():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def one_line(s, n=500):
+    s = re.sub(r"[\t\r\n]+", " ", str(s)).strip()
+    return s if len(s) <= n else s[: n - 3] + "..."
+
+
+class Bridge:
+    def __init__(self, cfg_path):
+        with open(cfg_path, "rb") as f:
+            c = tomllib.load(f)
+        if c.get("version") != 1:
+            raise SystemExit(f"{cfg_path}: version = 1 expected")
+        self.cfg_path = os.path.abspath(cfg_path)
+        self.checker = expand(c["checker"])
+        self.checker_env = {k: expand(v) for k, v in c.get("checker_env", {}).items()}
+        self.roots = [expand(r) for r in c.get("roots", [])]
+        self.scan_depth = int(c.get("scan_depth", 4))
+        self.remote_toml = expand(c["remote_toml"]) if c.get("remote_toml") else None
+        self.log_dir = expand(c["log_dir"])
+        self.approvals_dir = expand(c["approvals_dir"])
+        self.messages_dir = expand(c["messages_dir"]) if c.get("messages_dir") else None
+        self.owner_name = c.get("owner_name", "the owner")
+        self.coordinator = c.get("coordinator", "cjt-coordinator")
+        self.ssh = expand(c.get("ssh", "/usr/bin/ssh"))
+        self.remote_shell = c.get("remote_shell", "bash")
+        self.local_shell = c.get("local_shell", "/bin/bash")
+        self.mac_sandbox = bool(c.get("mac_sandbox", True))
+        self.protect = [expand(p) for p in c.get("protect", [])] + [
+            self.log_dir, self.approvals_dir, os.path.dirname(self.cfg_path),
+            os.path.expanduser("~/Library/LaunchAgents")]
+        self.retention = int(c.get("retention_days", 31)) * 86400
+        self.default_timeout = parse_duration(c.get("default_timeout", "10m"))
+        self.max_timeout = parse_duration(c.get("max_timeout", "2h"))
+        self.poll = float(c.get("poll_seconds", 0.5))
+        self.scan_every = float(c.get("scan_seconds", 30))
+        self.max_parallel = int(c.get("max_parallel", 8))
+        self.local_path = c.get("local_path", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        for d in ("out", "requests", "pending", "pending/done", "jobs"):
+            os.makedirs(os.path.join(self.log_dir, d), mode=0o700, exist_ok=True)
+        self.lock = threading.Lock()
+        self.inflight = set()
+        self.spools = []
+        self.unsafe_logged = set()
+        self.last_scan = 0.0
+        self.last_clean = 0.0
+        self.host_sems = {}
+        self.remote_cache = (None, None, None)   # (mtime, hosts, error)
+
+    # ---- log
+    def log(self, start, worker, host, mode, check, result, rid, command):
+        line = "\t".join(one_line(x, 2000) for x in
+                         (start, now_iso(), worker or "-", host or "-", mode or "-", check, result, rid, command))
+        name = os.path.join(self.log_dir, f"exec-{dt.datetime.now(dt.timezone.utc):%Y-%m}.log")
+        with self.lock, open(name, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    # ---- checker (identity and grants)
+    def run_checker(self, *args):
+        env = dict(os.environ)
+        env.update(self.checker_env)
+        try:
+            p = subprocess.run([self.checker, *args], capture_output=True, text=True, timeout=120, env=env)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 2, "", f"checker failed: {e}"
+        return p.returncode, p.stdout.strip(), one_line(p.stderr) or f"exit {p.returncode}"
+
+    def owner(self, path):
+        rc, out, err = self.run_checker("owner", path)
+        worker = out.splitlines()[0].strip() if rc == 0 and out else ""
+        if rc != 0 or not WORKER_RE.match(worker):
+            raise Refused("who", err if rc != 0 else f"unexpected owner answer {out!r}")
+        return worker
+
+    def grant_mode(self, worker, host):
+        rc, _, err = self.run_checker("may-exec", worker, host, "run")
+        if rc == 0:
+            return "run", "granted run"
+        rc2, _, err2 = self.run_checker("may-exec", worker, host, "read")
+        if rc2 == 0:
+            return "read", "granted read"
+        raise Refused("grant", err2 or err)
+
+    # ---- hosts (remote.toml)
+    def remote_hosts(self):
+        if not self.remote_toml:
+            return {}, "no remote_toml in the config"
+        try:
+            mtime = os.stat(self.remote_toml).st_mtime
+        except OSError as e:
+            return {}, f"remote.toml unreadable ({e.strerror})"
+        if self.remote_cache[0] == mtime:
+            return self.remote_cache[1], self.remote_cache[2]
+        hosts, err = {}, None
+        try:
+            with open(self.remote_toml, "rb") as f:
+                data = tomllib.load(f)
+            fmt = data.get("format") or data.get("version") or data.get("schema")
+            if fmt != REMOTE_FORMAT:
+                raise ValueError(f"format {fmt!r}, expected {REMOTE_FORMAT!r}")
+            for name, h in (data.get("hosts") or {}).items():
+                w = h.get("wrapper")
+                if w is not None and not (isinstance(w, list) and all(isinstance(x, str) for x in w)):
+                    raise ValueError(f"hosts.{name}.wrapper must be a list of strings")
+                lim = h.get("limits") or {}
+                hosts[name] = {
+                    "ssh": h.get("ssh") or name,
+                    "wrapper": w or [],
+                    "enabled": h.get("enabled", True) is not False,
+                    "time_cap": parse_duration(lim["time_cap"]) if lim.get("time_cap") else None,
+                    "concurrent": int(lim.get("concurrent") or 0),
+                }
+        except (OSError, ValueError, KeyError, tomllib.TOMLDecodeError) as e:
+            hosts, err = {}, f"remote.toml refused: {e}"
+            self.log(now_iso(), None, None, None, "remote.toml", "ERROR", "-", err)
+        self.remote_cache = (mtime, hosts, err)
+        return hosts, err
+
+    def host_info(self, host, mode):
+        if host == "mac":
+            return {"local": True, "wrapper": [], "time_cap": None, "concurrent": 0}
+        hosts, err = self.remote_hosts()
+        h = hosts.get(host)
+        if h is None:
+            if mode == "run":
+                raise Refused("host", err or f"{host} has no section in remote.toml, so no wrapper: read only")
+            return {"local": False, "ssh": host, "wrapper": [], "time_cap": None, "concurrent": 0}
+        if not h["enabled"]:
+            raise Refused("host", f"{host} is switched off in remote.toml (enabled = false)")
+        if mode == "run" and not h["wrapper"]:
+            raise Refused("host", f"{host} has no wrapper in remote.toml, so nothing runs there in run mode")
+        return dict(h, local=False)
+
+    def sem(self, host, n):
+        with self.lock:
+            if host not in self.host_sems:
+                self.host_sems[host] = threading.BoundedSemaphore(n if n > 0 else 64)
+            return self.host_sems[host]
+
+    # ---- the Mac's own sandbox
+    def sb_profile(self, mode):
+        def q(p):
+            return '"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        home = os.path.expanduser("~")
+        secret = [f"(subpath {q(home + '/.ssh')})", f"(subpath {q(home + '/Library/Keychains')})",
+                  r'(regex #"/\.env(\.[^/]*)?$")', r'(regex #"\.(key|pem|p12)$")',
+                  r'(regex #"/credentials[^/]*$")', r'(regex #"token[^/]*\.json$")']
+        lines = ["(version 1)", "(allow default)",
+                 "(deny file-read* file-write* " + " ".join(secret) + ")",
+                 "(deny file-write* " + " ".join(f"(subpath {q(p)})" for p in self.protect) + ")"]
+        if mode == "read":
+            lines.append('(deny file-write* (require-not (require-any (literal "/dev/null") '
+                         '(regex #"^/dev/(fd/|tty|stdout|stderr)"))))')
+            lines.append("(deny network*)")
+        return "\n".join(lines)
+
+    # ---- running
+    def build(self, h, mode, cmd, argv_read, cwd, folder, session=None):
+        if h["local"]:
+            if mode == "read":
+                argv = [os.path.expanduser(a) if a.startswith("~") else a for a in argv_read]
+            else:
+                argv = [self.local_shell, "-c", cmd]
+            if self.mac_sandbox:
+                argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile(mode)] + argv
+            local_cwd = folder
+            if cwd:
+                c = os.path.realpath(os.path.join(folder, os.path.expanduser(cwd)))
+                if not os.path.isdir(c):
+                    raise Refused("cwd", f"{cwd} is not a folder")
+                local_cwd = c
+            return argv, local_cwd
+        inner = h["wrapper"] + (argv_read if mode == "read" else [self.remote_shell, "-c", cmd])
+        remote = shlex.join(inner)
+        if cwd:
+            remote = f"cd {shlex.quote(cwd)} && {remote}"
+        if session:
+            log = f".cjt-exec/jobs/{session}.log"
+            script = (f"mkdir -p .cjt-exec/jobs; {{ echo \"START $(date -u +%FT%TZ)\"; {remote}; "
+                      f"echo \"END $? $(date -u +%FT%TZ)\"; }} >> {log} 2>&1")
+            remote = shlex.join(["tmux", "new-session", "-d", "-s", session, script])
+        return [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", h["ssh"], "--", remote], None
+
+    def execute(self, argv, cwd, stdin, timeout, out_path, err_path):
+        env = dict(os.environ, PATH=self.local_path)
+        with open(out_path, "wb") as fo, open(err_path, "wb") as fe:
+            try:
+                p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=fe,
+                                     start_new_session=True)
+            except OSError as e:
+                fe.write(f"cjt-exec: cannot start: {e}\n".encode())
+                return EXIT_BRIDGE, "error"
+            try:
+                p.communicate(input=stdin or b"", timeout=timeout)
+            except subprocess.TimeoutExpired:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(p.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    try:
+                        p.wait(timeout=5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                return EXIT_TIMEOUT, "timeout"
+        rc = p.returncode
+        return (128 - rc if rc < 0 else rc), "ok"
+
+    # ---- answering the worker
+    def answer(self, sp, rid, status, code, reason="", out=b"", err=b"", out_name=None, pending=False):
+        if out_name:
+            write_at(sp.inn, out_name, out[: LIMITS["out_file"]])
+        elif out:
+            write_at(sp.inn, f"{rid}.out", out[: LIMITS["out"]])
+        if err:
+            write_at(sp.inn, f"{rid}.err", err[: LIMITS["err"]])
+        body = f"status={status}\nexit={code}\nreason={one_line(reason)}\n"
+        if len(out) > (LIMITS["out_file"] if out_name else LIMITS["out"]):
+            body += f"truncated=1\nfull_output={os.path.join(self.log_dir, 'out', rid + '.out')}\n"
+        write_at(sp.inn, f"{rid}.pending" if pending else f"{rid}.done", body.encode())
+
+    # ---- one request
+    def take(self, sp, rid):
+        meta_raw = read_at(sp.out, f"{rid}.req", LIMITS["req"]).decode("utf-8", "strict")
+        meta = {}
+        for line in meta_raw.splitlines():
+            if not line.strip():
+                continue
+            k, sep, v = line.partition("=")
+            if not sep or k not in ("v", "op", "host", "timeout", "detach", "out", "cwd", "stdin", "job"):
+                raise Unsafe(f"bad request line {line[:60]!r}")
+            meta[k] = v
+        if meta.get("v") != "1":
+            raise Unsafe("request version 1 expected")
+        cmd = read_at(sp.out, f"{rid}.cmd", LIMITS["cmd"]).decode("utf-8", "strict") \
+            if exists_at(sp.out, f"{rid}.cmd") else ""
+        data = read_at(sp.out, f"{rid}.in", LIMITS["stdin"]) if meta.get("stdin") == "1" else b""
+        keep = os.path.join(self.log_dir, "requests", rid)
+        os.makedirs(keep, mode=0o700)          # fails on a reused id
+        with open(os.path.join(keep, "req"), "w") as f:
+            f.write(meta_raw)
+        with open(os.path.join(keep, "cmd"), "w") as f:
+            f.write(cmd)
+        if data:
+            with open(os.path.join(keep, "in"), "wb") as f:
+                f.write(data)
+        for n in (f"{rid}.req", f"{rid}.cmd", f"{rid}.in"):
+            try:
+                os.unlink(n, dir_fd=sp.out)
+            except FileNotFoundError:
+                pass
+        return meta, cmd, data
+
+    def handle(self, folder, rid):
+        start = now_iso()
+        worker = host = mode = None
+        cmd = ""
+        try:
+            with Spool(folder) as sp:
+                try:
+                    meta, cmd, data = self.take(sp, rid)
+                except (Unsafe, UnicodeDecodeError, OSError) as e:
+                    if isinstance(e, OSError) and not isinstance(e, FileExistsError):
+                        e = Unsafe(f"cannot open the request safely ({e.strerror or e})")
+                    for n in (f"{rid}.req", f"{rid}.cmd", f"{rid}.in"):
+                        try:
+                            os.unlink(n, dir_fd=sp.out)
+                        except OSError:
+                            pass
+                    self.answer(sp, rid, "refused", EXIT_REFUSED, f"request refused: {e}")
+                    self.log(start, None, None, None, "-", "REFUSED request", rid, str(e))
+                    return
+                try:
+                    worker = self.owner(sp.out_path)
+                    op = meta.get("op", "run")
+                    if op == "hosts":
+                        rc, out, err = self.run_checker("hosts", worker, "--json")
+                        self.answer(sp, rid, "ok" if rc == 0 else "error", 0 if rc == 0 else EXIT_BRIDGE,
+                                    err if rc else "", out=(out + "\n").encode())
+                        self.log(start, worker, None, None, "owner ok", "hosts", rid, "hosts")
+                        return
+                    if op == "job":
+                        self.job_state(sp, rid, worker, meta.get("job", ""), start)
+                        return
+                    if op != "run":
+                        raise Refused("request", f"unknown op {op!r}")
+                    host = meta.get("host", "")
+                    if not HOST_RE.match(host):
+                        raise Refused("host", f"not a host name: {host!r}")
+                    mode, check = self.grant_mode(worker, host)
+                    self.run_request(sp, rid, worker, host, mode, check, meta, cmd, data, start)
+                except Refused as e:
+                    self.answer(sp, rid, "refused", EXIT_REFUSED, f"{e.rule}: {e.why}")
+                    self.log(start, worker, host, mode, "refused" if e.rule in ("who", "grant") else "granted",
+                             f"REFUSED {e.rule}: {e.why}", rid, cmd)
+        except Unsafe as e:
+            self.log(start, worker, host, mode, "-", f"REFUSED spool: {e}", rid, cmd)
+        except Exception as e:  # never die on one request
+            self.log(start, worker, host, mode, "-", f"ERROR {type(e).__name__}: {e}", rid, cmd)
+        finally:
+            with self.lock:
+                self.inflight.discard((folder, rid))
+
+    def run_request(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, approved_by=None):
+        if not cmd.strip():
+            raise Refused("request", "empty command")
+        h = self.host_info(host, mode)
+        argv_read = None
+        if mode == "read":
+            argv_read = check_read(cmd)
+        elif approved_by is None:
+            try:
+                check_run(cmd)
+            except Refused as e:
+                self.to_owner(sp, rid, worker, host, mode, check, meta, cmd, data, start, e)
+                return
+        detach = meta.get("detach") == "1"
+        if detach and (mode != "run" or h["local"]):
+            raise Refused("detach", "long jobs (-d) need a run grant on a server")
+        out_name = meta.get("out") or None
+        if out_name and not OUTNAME_RE.match(out_name):
+            raise Refused("request", f"not a plain file name for -o: {out_name!r}")
+        cwd = meta.get("cwd") or None
+        want = parse_duration(meta["timeout"]) if meta.get("timeout") else (h["time_cap"] or self.default_timeout)
+        timeout = min(want, h["time_cap"] or self.max_timeout, self.max_timeout)
+        session = f"{worker.replace(':', '-')}-{rid}" if detach else None
+        argv, local_cwd = self.build(h, mode, cmd, argv_read, cwd, sp.folder, session)
+        out_path = os.path.join(self.log_dir, "out", rid + ".out")
+        err_path = os.path.join(self.log_dir, "out", rid + ".err")
+        with self.sem(host, h["concurrent"]):
+            code, status = self.execute(argv, local_cwd, data, timeout, out_path, err_path)
+        with open(out_path, "rb") as f:
+            out = f.read(LIMITS["out_file"] + 1 if out_name else LIMITS["out"] + 1)
+        with open(err_path, "rb") as f:
+            err = f.read(LIMITS["err"])
+        reason, result = "", str(code)
+        if status == "timeout":
+            reason, result = f"stopped after {timeout} s", "TIMEOUT"
+        elif h["wrapper"] and code == 137:
+            reason, result = "stopped by the host's guard (or killed)", "STOPPED guard"
+        elif h["wrapper"] and code == 75:
+            reason, result = "refused by the host's guard (disk or memory)", "REFUSED host"
+        if detach and status == "ok" and code == 0:
+            with open(os.path.join(self.log_dir, "jobs", rid + ".json"), "w") as f:
+                json.dump({"worker": worker, "host": host, "session": session, "start": start}, f)
+            status, out = "detached", f"job={rid}\nsession={session}\n".encode()
+        if approved_by:
+            result = f"APPROVED {approved_by}; {result}"
+        self.answer(sp, rid, status, code, reason, out=out, err=err, out_name=out_name)
+        self.log(start, worker, host, mode, check, result, rid, cmd)
+
+    def job_state(self, sp, rid, worker, job, start):
+        path = os.path.join(self.log_dir, "jobs", job + ".json")
+        if not RID_RE.match(job) or not os.path.exists(path):
+            raise Refused("job", f"no such job {job!r}")
+        with open(path) as f:
+            j = json.load(f)
+        if j["worker"] != worker:
+            raise Refused("job", "that job belongs to another worker")
+        h = self.host_info(j["host"], "read")
+        s = shlex.quote(j["session"])
+        remote = (f"tmux has-session -t {s} 2>/dev/null && echo state=running || echo state=ended; "
+                  f"tail -n 50 .cjt-exec/jobs/{s}.log")
+        argv = [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", h["ssh"], "--", remote]
+        out_path = os.path.join(self.log_dir, "out", rid + ".out")
+        err_path = os.path.join(self.log_dir, "out", rid + ".err")
+        code, status = self.execute(argv, None, b"", 60, out_path, err_path)
+        with open(out_path, "rb") as f:
+            out = f.read(LIMITS["out"])
+        self.answer(sp, rid, status, code, out=out)
+        self.log(start, worker, j["host"], "read", "owner ok", f"job {job}: {code}", rid, "job")
+
+    # ---- refused commands go to a person
+    def to_owner(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, why):
+        pend = os.path.join(self.log_dir, "pending", rid + ".json")
+        with open(pend, "w") as f:
+            json.dump({"rid": rid, "folder": sp.folder, "worker": worker, "host": host, "meta": meta,
+                       "cmd": cmd, "stdin_sha256": hashlib.sha256(data).hexdigest(), "rule": why.rule,
+                       "why": why.why, "time": start}, f, indent=1)
+        if data:
+            with open(pend[:-5] + ".in", "wb") as f:
+                f.write(data)
+        if self.messages_dir and os.path.isdir(self.messages_dir):
+            ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            fence = "````"
+            text = (f"---\ntype: message\nproject: cjt-casamia\nworker: cjt-exec\ntime: {now_iso()}\n"
+                    f"to: [{self.coordinator}]\nkind: request\n"
+                    f"title: \"cjt-exec: {worker} asks to run a refused command on {host} ({why.rule})\"\n"
+                    f"refs: []\n---\n\n"
+                    f"The bridge refused this command ({why.rule}: {why.why}) and holds it for {self.owner_name}.\n\n"
+                    f"- worker: `{worker}`\n- host: `{host}` (grant: {mode})\n- request: `{rid}`\n"
+                    f"- stdin: {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:16]}\n\n"
+                    f"{fence}\n{cmd[:4000]}\n{fence}\n\n"
+                    f"**To approve** (only on {self.owner_name}'s OK): write the file `{rid}.ok` in "
+                    f"`{self.approvals_dir}`, with the approver's name on its first line. The bridge then runs "
+                    f"exactly this command once. Without it, nothing runs.\n")
+            with open(os.path.join(self.messages_dir, f"{ts}_cjt-exec_to_cjt-coordinator_request.md"), "w") as f:
+                f.write(text)
+        self.answer(sp, rid, "pending", EXIT_PENDING,
+                    f"refused ({why.rule}: {why.why}); sent to {self.owner_name} through {self.coordinator}. "
+                    f"Wait with: cjt-exec wait {rid}",
+                    pending=True)
+        self.log(start, worker, host, mode, check, f"PENDING {why.rule}: {why.why}", rid, cmd)
+
+    def check_approvals(self):
+        try:
+            names = os.listdir(self.approvals_dir)
+        except OSError:
+            return
+        for n in names:
+            if not n.endswith(".ok"):
+                continue
+            rid = n[:-3]
+            pend = os.path.join(self.log_dir, "pending", rid + ".json")
+            if not RID_RE.match(rid) or not os.path.exists(pend):
+                continue
+            key = ("approval", rid)
+            with self.lock:
+                if key in self.inflight:
+                    continue
+                self.inflight.add(key)
+            self.pool.submit(self.run_approved, rid, os.path.join(self.approvals_dir, n), pend, key)
+
+    def run_approved(self, rid, ok_path, pend, key):
+        start = now_iso()
+        try:
+            with open(ok_path, "r", encoding="utf-8", errors="replace") as f:
+                first = (f.readline() or "").strip()
+            by = re.sub(r"[^A-Za-z0-9 ._-]", "", first)[:40] or "approved"
+            with open(pend) as f:
+                p = json.load(f)
+            data = b""
+            if os.path.exists(pend[:-5] + ".in"):
+                with open(pend[:-5] + ".in", "rb") as f:
+                    data = f.read()
+            if hashlib.sha256(data).hexdigest() != p["stdin_sha256"]:
+                raise Unsafe("held stdin changed")
+            done = os.path.join(self.log_dir, "pending", "done")
+            os.rename(pend, os.path.join(done, rid + ".json"))
+            if os.path.exists(pend[:-5] + ".in"):
+                os.rename(pend[:-5] + ".in", os.path.join(done, rid + ".in"))
+            with Spool(p["folder"]) as sp:
+                try:
+                    worker = self.owner(sp.out_path)
+                    if worker != p["worker"]:
+                        raise Refused("who", "the folder's owner changed since the request")
+                    mode, check = self.grant_mode(worker, p["host"])
+                    if mode != "run":
+                        raise Refused("grant", "the run grant has ended since the request")
+                    self.run_request(sp, rid, worker, p["host"], mode, check, p["meta"], p["cmd"], data, start,
+                                     approved_by=by)
+                except Refused as e:
+                    self.answer(sp, rid, "refused", EXIT_REFUSED, f"{e.rule}: {e.why}")
+                    self.log(start, p["worker"], p["host"], "run", "approval", f"REFUSED {e.rule}: {e.why}",
+                             rid, p["cmd"])
+        except Exception as e:
+            self.log(start, None, None, None, "approval", f"ERROR {type(e).__name__}: {e}", rid, "-")
+        finally:
+            with self.lock:
+                self.inflight.discard(key)
+
+    # ---- finding requests
+    def scan(self):
+        found = []
+
+        def walk(path, depth):
+            try:
+                it = os.scandir(path)
+            except OSError:
+                return
+            with it:
+                for e in it:
+                    if e.name == ".cjt-exec":
+                        if e.is_dir(follow_symlinks=False):
+                            found.append(path)
+                        continue
+                    if e.name.startswith(".") or e.name in ("node_modules", "__pycache__", "venv"):
+                        continue
+                    if depth < self.scan_depth and e.is_dir(follow_symlinks=False):
+                        walk(e.path, depth + 1)
+
+        for r in self.roots:
+            if os.path.isdir(os.path.join(r, ".cjt-exec")) and not os.path.islink(os.path.join(r, ".cjt-exec")):
+                found.append(r)
+            walk(r, 1)
+        self.spools = sorted(set(found))
+
+    def waiting(self, folder):
+        try:
+            with Spool(folder) as sp:
+                names = os.listdir(sp.out)
+        except Unsafe as e:
+            if folder not in self.unsafe_logged:     # once per folder and run
+                self.unsafe_logged.add(folder)
+                self.log(now_iso(), None, None, None, "-", f"REFUSED spool: {e}", "-", folder)
+            return []
+        return [n[:-4] for n in names if n.endswith(".req") and RID_RE.match(n[:-4])]
+
+    def clean(self):
+        limit = time.time() - self.retention
+        for sub in ("out", "requests", "pending/done"):
+            base = os.path.join(self.log_dir, sub)
+            for n in os.listdir(base):
+                p = os.path.join(base, n)
+                try:
+                    if os.lstat(p).st_mtime < limit:
+                        if os.path.isdir(p) and not os.path.islink(p):
+                            for m in os.listdir(p):
+                                os.unlink(os.path.join(p, m))
+                            os.rmdir(p)
+                        else:
+                            os.unlink(p)
+                except OSError:
+                    pass
+        for folder in self.spools:
+            try:
+                with Spool(folder) as sp:
+                    for n in os.listdir(sp.inn):
+                        st = os.stat(n, dir_fd=sp.inn, follow_symlinks=False)
+                        if (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)) and st.st_mtime < limit:
+                            os.unlink(n, dir_fd=sp.inn)
+            except (Unsafe, OSError):
+                pass
+
+    def tick(self):
+        t = time.time()
+        if t - self.last_scan >= self.scan_every:
+            self.scan()
+            self.last_scan = t
+        for folder in self.spools:
+            for rid in self.waiting(folder):
+                key = (folder, rid)
+                with self.lock:
+                    if key in self.inflight:
+                        continue
+                    self.inflight.add(key)
+                self.pool.submit(self.handle, folder, rid)
+        self.check_approvals()
+        if t - self.last_clean >= 3600:
+            self.clean()
+            self.last_clean = t
+
+    def serve(self, once=False):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_parallel) as self.pool:
+            if once:
+                self.scan_every = 0
+                self.tick()
+                self.pool.shutdown(wait=True)
+                return
+            while True:
+                self.tick()
+                time.sleep(self.poll)
+
+    # ---- install help
+    def plist(self):
+        label = "cjt.casamia.cjt-execd"
+        args = "".join(f"<string>{a}</string>" for a in (sys.executable, os.path.abspath(__file__),
+                                                         "--config", self.cfg_path))
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key><array>{args}</array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardErrorPath</key><string>{os.path.join(self.log_dir, 'cjt-execd.err')}</string>
+</dict></plist>
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="cjt-exec bridge")
+    ap.add_argument("--config", default=os.environ.get("CJT_EXEC_CONFIG", "~/.config/cjt-exec/config.toml"))
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--once", action="store_true", help="handle what is waiting, then exit")
+    g.add_argument("--check", action="store_true", help="read config and remote.toml, print, exit")
+    g.add_argument("--print-plist", action="store_true", help="print the launchd agent")
+    a = ap.parse_args()
+    b = Bridge(os.path.expanduser(a.config))
+    if a.print_plist:
+        print(b.plist(), end="")
+    elif a.check:
+        hosts, err = b.remote_hosts()
+        print(json.dumps({"config": b.cfg_path, "roots": b.roots, "mac_sandbox": b.mac_sandbox,
+                          "remote_toml": b.remote_toml, "remote_error": err, "hosts": hosts}, indent=1))
+        sys.exit(1 if err else 0)
+    else:
+        b.serve(once=a.once)
+
+
+if __name__ == "__main__":
+    main()

@@ -31,3 +31,23 @@ read-only deploy key: `init` creates it, prints it with the link where to add it
 | `auto on/off` | background pull at shell start, at most every 12 h |
 
 `cjt-statusinfo` (uptime, IP) feeds the screen and tmux status bars on Linux, NAS and macOS.
+
+## cjt-exec (in development)
+
+A bridge for sandboxed AI workers that need to run a command on the Mac or on a server:
+
+```sh
+cjt-exec <host> '<command>'          # e.g. cjt-exec mac 'git status'
+```
+
+- **`cjt-exec`** (the worker side, POSIX sh) holds no key and opens no connection. It leaves the request in
+  the worker's own folder (`.cjt-exec/out/`) and waits for the answer (`.cjt-exec/in/`).
+- **`cjt-execd`** (the bridge, Python 3.11+, standard library only) runs outside every sandbox as the Mac's
+  user. For each request it:
+  1. finds out who is asking from the folder, not from the worker;
+  2. checks that worker's grant for the host (read or run);
+  3. refuses deleting, privilege, pushing, sending, keys and service changes, and holds them for the owner's OK;
+  4. runs the command locally (under `sandbox-exec`) or over ssh, through the host's own wrapper;
+  5. logs one line per request.
+- **Config:** every path comes from a TOML config (see the top of `cjt-execd`).
+- **Tests:** `python3 tests/test_cjt_exec.py` (temporary folders and fakes only).

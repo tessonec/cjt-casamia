@@ -1,0 +1,136 @@
+#!/bin/sh
+# cjt-exec — run a command on the Mac or on a server through the cjt-exec bridge.
+#
+# The worker side holds no key and opens no connection. It leaves the request in its own folder
+# (<folder>/.cjt-exec/out/) and waits for the bridge's answer (<folder>/.cjt-exec/in/). The bridge
+# knows who is asking from that folder, checks the grant and the refusals, runs the command and logs it.
+#
+#   cjt-exec [-t TIME] [-o FILE] [-d] [-n] HOST 'COMMAND'
+#        -t TIME   timeout (90s, 10m, 2h; the host's own limit wins)
+#        -o FILE   write stdout to .cjt-exec/in/FILE (up to 50 MB) instead of printing it (1 MB)
+#        -d        long job: runs in a named tmux session on the host; prints the job id
+#        -n        do not pass stdin (otherwise stdin is passed on when it is not a terminal, up to 20 MB)
+#   cjt-exec job ID     state and last 50 lines of a long job
+#   cjt-exec wait ID    wait for the answer to a request that was sent to the owner
+#   cjt-exec hosts      the hosts this worker may reach, and how (read / run)
+#
+# HOST is a short name (mac, or a server name from the SSH configuration). The folder is $CJT_EXEC_DIR, else the nearest
+# folder upwards with a CLAUDE.md, else the current folder.
+#
+# Exit: the command's own exit code; 124 timeout, 125 bridge error or no answer, 126 refused,
+#       76 refused but sent to the owner (see: cjt-exec wait ID).
+set -eu
+
+say() { printf 'cjt-exec: %s\n' "$*" >&2; }
+die() { say "$*"; exit 125; }
+usage() { sed -n '2,24s/^# \{0,1\}//p' "$0" >&2; exit 125; }
+
+folder() {
+  if [ -n "${CJT_EXEC_DIR:-}" ]; then printf '%s\n' "$CJT_EXEC_DIR"; return; fi
+  d=$(pwd -P)
+  while [ "$d" != / ]; do
+    if [ -e "$d/CLAUDE.md" ]; then printf '%s\n' "$d"; return; fi
+    d=$(dirname "$d")
+  done
+  pwd -P
+}
+
+SPOOL=$(folder)/.cjt-exec
+POLL=${CJT_EXEC_POLL:-0.5}
+mkdir -p "$SPOOL/out" "$SPOOL/in"
+[ -e "$SPOOL/.gitignore" ] || printf '*\n' > "$SPOOL/.gitignore"
+
+newid() {
+  printf '%s-%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$$" "$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+}
+
+seconds() {   # 90 / 90s / 10m / 10min / 2h -> seconds
+  n=$(printf '%s' "$1" | sed -n 's/^\([0-9][0-9]*\).*$/\1/p')
+  [ -n "$n" ] || die "not a duration: $1"
+  case $1 in *h|*hr|*hour|*hours) echo $((n * 3600)) ;; *m|*min|*mins) echo $((n * 60)) ;; *) echo "$n" ;; esac
+}
+
+send() {      # ID KEY=VALUE...: the request file appears last and at once
+  id=$1; shift
+  tmp=$SPOOL/out/.$id.req.tmp
+  : > "$tmp"
+  for kv in "$@"; do printf '%s\n' "$kv" >> "$tmp"; done
+  mv "$tmp" "$SPOOL/out/$id.req"
+}
+
+await() {     # ID MAX_SECONDS -> 0 answered, 2 sent to the owner, 1 no answer
+  end=$(( $(date +%s) + $2 ))
+  while :; do
+    [ -f "$SPOOL/in/$1.done" ] && return 0
+    [ -f "$SPOOL/in/$1.pending" ] && [ "${3:-}" != final ] && return 2
+    [ "$(date +%s)" -ge "$end" ] && return 1
+    sleep "$POLL"
+  done
+}
+
+field() { sed -n "s/^$1=//p" "$2" | head -n 1; }
+
+finish() {    # ID: print the answer, exit with its code
+  d=$SPOOL/in/$1.done
+  status=$(field status "$d"); code=$(field exit "$d"); reason=$(field reason "$d")
+  [ -f "$SPOOL/in/$1.out" ] && cat "$SPOOL/in/$1.out"
+  [ -f "$SPOOL/in/$1.err" ] && cat "$SPOOL/in/$1.err" >&2
+  case $status in
+    ok) ;;
+    detached) say "long job started; follow it with: cjt-exec job $1" ;;
+    *) say "$status${reason:+: $reason}" ;;
+  esac
+  [ "$(field truncated "$d")" = 1 ] && say "output cut; the full output is kept on the Mac"
+  exit "${code:-125}"
+}
+
+wait_answer() {   # ID MAX_SECONDS
+  set +e; await "$1" "$2"; r=$?; set -e
+  case $r in
+    0) finish "$1" ;;
+    2) say "$(field reason "$SPOOL/in/$1.pending")"; exit 76 ;;
+    *) die "no answer from the bridge after $2 s (is cjt-execd running on the Mac?); request $1" ;;
+  esac
+}
+
+case ${1:-} in
+  ""|-h|--help) usage ;;
+  hosts)
+    id=$(newid); send "$id" v=1 op=hosts; wait_answer "$id" 120 ;;
+  job)
+    [ $# -eq 2 ] || usage
+    id=$(newid); send "$id" v=1 op=job "job=$2"; wait_answer "$id" 180 ;;
+  wait)
+    [ $# -eq 2 ] || usage
+    case $2 in */*|.*) die "not a request id: $2" ;; esac
+    set +e; await "$2" "${CJT_EXEC_WAIT:-86400}" final; r=$?; set -e
+    [ $r -eq 0 ] && finish "$2"
+    die "still no answer for $2" ;;
+esac
+
+timeout=; out=; detach=0; nostdin=0
+while getopts t:o:dn opt; do
+  case $opt in
+    t) timeout=$OPTARG; seconds "$timeout" >/dev/null ;;
+    o) out=$OPTARG ;;
+    d) detach=1 ;;
+    n) nostdin=1 ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 2 ] || usage
+host=$1; cmd=$2
+case $host in *[!a-z0-9.-]*|"") die "not a host name: $host" ;; esac
+case $out in *[!A-Za-z0-9._-]*) die "-o takes a plain file name" ;; esac
+cwd=${CJT_EXEC_CWD:-}
+case $cwd in *'
+'*) die "CJT_EXEC_CWD may not contain a newline" ;; esac
+
+id=$(newid)
+printf '%s' "$cmd" > "$SPOOL/out/$id.cmd"
+stdin=0
+if [ "$nostdin" = 0 ] && [ ! -t 0 ]; then cat > "$SPOOL/out/$id.in"; stdin=1; fi
+send "$id" v=1 op=run "host=$host" "timeout=$timeout" "detach=$detach" "out=$out" "cwd=$cwd" "stdin=$stdin"
+limit=$(seconds "${timeout:-2h}")
+wait_answer "$id" $((limit + 900))
