@@ -529,6 +529,8 @@ class Bridge:
         if host == "mac":
             return {"local": True, "name": "mac", "wrapper": [], "time_cap": None, "concurrent": 0}
         hosts, err = self.remote_hosts()
+        if err:                     # without the table nobody knows which hosts are switched off: nothing at all
+            raise Refused("table", err)
         h = hosts.get(host)
         if h is None:
             if mode == "run":
@@ -714,10 +716,21 @@ class Bridge:
     def run_request(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, approved_by=None):
         if not cmd.strip():
             raise Refused("request", "empty command")
-        h = self.host_info(host, mode)
+        only_read = ""
+        try:
+            h = self.host_info(host, mode)
+        except Refused as e:
+            if mode != "run" or e.rule != "host" or "enabled = false" in e.why:
+                raise
+            only_read = e.why                     # a run grant, but no wrapper there yet: read commands only
+            mode, check = "read", f"{check}; read only here"
+            h = self.host_info(host, "read")
         argv_read = None
         if mode == "read":
-            argv_read = check_read(cmd)
+            try:
+                argv_read = check_read(cmd)
+            except Refused as e:
+                raise Refused(e.rule, f"{e.why} ({only_read})" if only_read else e.why)
         elif approved_by is None:
             try:
                 check_run(cmd)

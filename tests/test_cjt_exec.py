@@ -337,6 +337,9 @@ class TestBridge(unittest.TestCase):
         code, _, err = self.e.client(self.e.w2, "-n", "srv3", "uptime; ls")
         self.assertEqual(code, 126)
         self.assertIn("no wrapper", err)
+        code, out, err = self.e.client(self.e.w2, "-n", "srv3", "echo read-only-here")   # run grant, no wrapper
+        self.assertEqual((code, out), (0, b"read-only-here\n"), err)                       # -> read commands only
+        self.assertTrue(any("read only here" in l for l in self.e.log_lines()))
 
     def test_links_are_not_followed(self):
         # stdin given as a link to a file outside the folder: refused, the file is never read
