@@ -101,7 +101,8 @@ class Env:
         self.kit = os.path.join(r, "kit.json")
         put(self.kit, json.dumps({"owners": {self.w1: "w1", self.w2: "w2", self.nogrant: "w3"},
                                   "grants": {"w1": {"mac": "read"},
-                                             "w2": {"mac": "run", "srv1": "run", "srv2": "run", "srv3": "run"}}}))
+                                             "w2": {"mac": "run", "srv1": "run", "srv1.long": "run",
+                                                    "srv2": "run", "srv3": "run"}}}))
         self._script("checker", FAKE_CHECKER.format(py=sys.executable))
         self._script("ssh", FAKE_SSH)
         self.guard = self._script("guard.sh", FAKE_GUARD)
@@ -109,6 +110,7 @@ class Env:
         put(self.remote, textwrap.dedent(f"""\
             format = "bdlt-remote/1"
             [hosts.srv1]
+            aliases = ["srv1.long"]
             ssh = "srv1.example"
             wrapper = ["{self.guard}", "-c", "8", "-l", "guard.log", "--"]
             [hosts.srv1.limits]
@@ -317,6 +319,16 @@ class TestBridge(unittest.TestCase):
         self.assertIn("srv1.example", ssh_args)
         self.assertIn("BatchMode=yes", ssh_args)
         self.assertIn("-c 8 -l guard.log --", get(self.e.guard_log))
+
+    def test_alias_finds_the_same_section(self):
+        code, out, err = self.e.client(self.e.w2, "-n", "srv1.long", "echo via alias")
+        self.assertEqual((code, out), (0, b"via alias\n"), err)
+        self.assertIn("srv1.example", get(self.e.ssh_log).splitlines())   # same ssh alias and wrapper
+        self.assertIn("-c 8 -l guard.log --", get(self.e.guard_log))
+        put(self.e.remote, get(self.e.remote).replace('[hosts.srv3]', '[hosts.srv3]\naliases = ["srv1.long"]'))
+        code, _, err = self.e.client(self.e.w2, "-n", "srv1.long", "echo x")
+        self.assertEqual(code, 126)                                      # one name in two sections: refused
+        self.assertIn("two sections", err)
 
     def test_disabled_host_and_host_without_wrapper(self):
         code, _, err = self.e.client(self.e.w2, "-n", "srv2", "ls")
