@@ -434,9 +434,8 @@ class Bridge:
         self.scan_every = float(c.get("scan_seconds", 30))
         self.max_parallel = int(c.get("max_parallel", 8))
         self.local_path = c.get("local_path", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
-        for d in ("out", "requests", "pending", "pending/done", "jobs"):
-            os.makedirs(os.path.join(self.log_dir, d), mode=0o700, exist_ok=True)
         self.lock = threading.Lock()
+        self.dry = False                 # --check: write nothing at all
         self.inflight = set()
         self.spools = []
         self.unsafe_logged = set()
@@ -447,7 +446,9 @@ class Bridge:
 
     # ---- log
     def log(self, start, worker, host, mode, check, result, rid, command):
-        line = "\t".join(one_line(x, 2000) for x in
+        if self.dry:
+            return
+        line ="\t".join(one_line(x, 2000) for x in
                          (start, now_iso(), worker or "-", host or "-", mode or "-", check, result, rid, command))
         name = os.path.join(self.log_dir, f"exec-{dt.datetime.now(dt.timezone.utc):%Y-%m}.log")
         with self.lock, open(name, "a", encoding="utf-8") as f:
@@ -940,6 +941,8 @@ class Bridge:
             self.last_clean = t
 
     def serve(self, once=False):
+        for d in ("out", "requests", "pending", "pending/done", "jobs"):
+            os.makedirs(os.path.join(self.log_dir, d), mode=0o700, exist_ok=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_parallel) as self.pool:
             if once:
                 self.scan_every = 0
@@ -980,6 +983,7 @@ def main():
     if a.print_plist:
         print(b.plist(), end="")
     elif a.check:
+        b.dry = True
         hosts, err = b.remote_hosts()
         print(json.dumps({"config": b.cfg_path, "roots": b.roots, "mac_sandbox": b.mac_sandbox,
                           "remote_toml": b.remote_toml, "remote_error": err, "hosts": hosts}, indent=1))
