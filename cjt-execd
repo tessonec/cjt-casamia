@@ -792,7 +792,9 @@ class Bridge:
                     self.log(start, None, None, None, "-", "REFUSED request", rid, str(e))
                     return
                 try:
+                    t_owner = time.monotonic()
                     worker = self.owner(sp.out_path)
+                    owner_secs = time.monotonic() - t_owner     # logged: the check builds every worker's profile
                     op = meta.get("op", "run")
                     if op == "hosts":
                         rc, out, err = self.run_checker("hosts", worker, "--json")
@@ -809,6 +811,7 @@ class Bridge:
                     if not HOST_RE.match(host):
                         raise Refused("host", f"not a host name: {host!r}")
                     mode, check = self.grant_mode(worker, host)
+                    check = f"{check}; owner {owner_secs:.1f} s"
                     self.run_request(sp, rid, worker, host, mode, check, meta, cmd, data, start)
                 except Refused as e:
                     self.answer(sp, rid, "refused", EXIT_REFUSED, f"{e.rule}: {e.why}")

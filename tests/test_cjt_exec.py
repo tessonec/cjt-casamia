@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -306,7 +307,8 @@ class TestBridge(unittest.TestCase):
         self.assertIn(b"hello.txt", out)
         code, out, err = self.e.client(self.e.w1, "mac", "cat hello.txt")
         self.assertEqual((code, out), (0, b"hello\n"), err)
-        self.assertTrue(any("\tw1\tmac\tread\tgranted read\t0\t" in l for l in self.e.log_lines()))
+        self.assertTrue(any(re.search(r"\tw1\tmac\tread\tgranted read; owner \d+\.\d s\t0\t", l)
+                            for l in self.e.log_lines()))
 
     def test_read_mode_refusals(self):
         for cmd in ("ls | head", "rm hello.txt", "sh -c ls"):
