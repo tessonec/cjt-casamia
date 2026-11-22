@@ -12,6 +12,11 @@ sandbox as the Mac's user, and for each request:
 Refused commands go to a person (a Milestones request); an approval file lets the bridge run that exact
 command once.
 
+Cloud chats (off unless `cloud_root` is set) leave one signed file per request in <cloud_root>/<name>/out/
+(a synced Drive folder): HMAC-SHA256 with that chat's key from `cloud_keys_dir`, a time no older than
+`cloud_max_age`, an id used once. They are worker `cloud:<name>` for the grants, and never run on the Mac.
+See verify_cloud() for the file format.
+
 Every path comes from the config file (TOML, --config or $CJT_EXEC_CONFIG); nothing private is in this file.
 Needs Python 3.11+ (tomllib). Standard library only.
 
