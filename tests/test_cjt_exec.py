@@ -102,7 +102,14 @@ class Env:
         put(self.kit, json.dumps({"owners": {self.w1: "w1", self.w2: "w2", self.nogrant: "w3"},
                                   "grants": {"w1": {"mac": "read"},
                                              "w2": {"mac": "run", "srv1": "run", "srv1.long": "run",
-                                                    "srv2": "run", "srv3": "run"}}}))
+                                                    "srv2": "run", "srv3": "run"},
+                                             "cloud:chat1": {"srv1": "run", "mac": "run"}}}))
+        for name in ("chat1", "chat2"):                   # chat2 has a folder but no key
+            for d in ("out", "in"):
+                os.makedirs(os.path.join(r, "cloud", name, d))
+        os.makedirs(os.path.join(r, "keys"))
+        self.cloud_key = "k" * 40
+        put(os.path.join(r, "keys", "chat1"), self.cloud_key + "\n")
         self._script("checker", FAKE_CHECKER.format(py=sys.executable))
         self._script("ssh", FAKE_SSH)
         self.guard = self._script("guard.sh", FAKE_GUARD)
@@ -144,6 +151,9 @@ class Env:
             remote_shell = "sh"
             mac_sandbox = {"true" if sandbox else "false"}
             poll_seconds = 0.05
+            cloud_root = "{os.path.join(r, 'cloud')}"
+            cloud_keys_dir = "{os.path.join(r, 'keys')}"
+            cloud_settle_seconds = 0
             [[hold]]
             program = "tool"
             sub = ["build", "update"]
@@ -182,6 +192,27 @@ class Env:
             time.sleep(0.05)
         out, err = p.communicate(timeout=10)
         return p.returncode, out, err.decode()
+
+    def cloud(self, name, rid, host, cmd, key=None, when=None, stdin=b"", bad_sig=False):
+        """Leave a signed cloud request the way a chat would, let the bridge run once, return (done, out)."""
+        import base64, datetime as dt, hashlib, hmac
+        t = when or dt.datetime.now(dt.timezone.utc)
+        body = f"v=1\nid={rid}\ntime={t:%Y-%m-%dT%H:%M:%SZ}\nhost={host}\n"
+        if stdin:
+            body += f"stdin_b64={base64.b64encode(stdin).decode()}\n"
+        body = (body + "\n" + cmd + "\n").encode()
+        sig = hmac.new((key or self.cloud_key).encode(), body, hashlib.sha256).hexdigest()
+        if bad_sig:
+            sig = "0" * 64
+        folder = os.path.join(self.root, "cloud", name)
+        with open(os.path.join(folder, "out", rid + ".req"), "wb") as f:
+            f.write(body + f"sig={sig}\n".encode())
+        self.bridge_once()
+        done = os.path.join(folder, "in", rid + ".done")
+        pending = os.path.join(folder, "in", rid + ".pending")
+        out = os.path.join(folder, "in", rid + ".out")
+        return (get(done) if os.path.exists(done) else get(pending) if os.path.exists(pending) else ""), \
+            (get(out) if os.path.exists(out) else "")
 
     def log_lines(self):
         lines = []
@@ -312,6 +343,34 @@ class TestBridge(unittest.TestCase):
         self.assertIn("grant", err)
         code, _, err = self.e.client(self.e.w1, "srv1", "ls")
         self.assertEqual(code, 126)
+
+    def test_cloud_chat(self):
+        import datetime as dt
+        e = self.e
+        done, out = e.cloud("chat1", "20261122T090000Z-1-aaaa", "srv1", "echo from the cloud; cat", stdin=b"in\n")
+        self.assertIn("status=ok", done)
+        self.assertEqual(out, "from the cloud\nin\n")
+        self.assertTrue(any("\tcloud:chat1\tsrv1\trun\t" in l for l in e.log_lines()))
+        cases = [  # (name, rid, host, command, extra) -> the reason expected in the answer
+            ("chat1", "20261122T090000Z-2-aaaa", "srv1", "echo x", {"bad_sig": True}, "wrong signature"),
+            ("chat1", "20261122T090000Z-3-aaaa", "srv1", "echo x",
+             {"when": dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)}, "replay"),
+            ("chat1", "20261122T090000Z-4-aaaa", "mac", "ls", {}, "never run commands on the Mac"),
+            ("chat2", "20261122T090000Z-5-aaaa", "srv1", "echo x", {}, "no key"),
+            ("chat1", "20261122T090000Z-6-aaaa", "srv1", "echo x", {"key": "wrong" * 8}, "wrong signature"),
+        ]
+        for name, rid, host, cmd, extra, reason in cases:
+            with self.subTest(reason=reason):
+                done, out = e.cloud(name, rid, host, cmd, **extra)
+                self.assertIn("status=refused", done)
+                self.assertIn(reason, done)
+                self.assertEqual(out, "")
+        done, _ = e.cloud("chat1", "20261122T090000Z-7-aaaa", "srv1", "tool build x")   # held: to the owner
+        self.assertIn("status=pending", done)
+        done, out = e.cloud("chat1", "20261122T090000Z-1-aaaa", "srv1", "echo again")   # a reused id
+        self.assertIn("status=ok", done)                     # the first answer stays as it was
+        self.assertEqual(out, "from the cloud\nin\n")
+        self.assertTrue(any("seen before" in l for l in e.log_lines()))
 
     def test_held_command_goes_to_the_owner(self):
         code, _, err = self.e.client(self.e.w2, "-n", "srv1", "tool build all")
