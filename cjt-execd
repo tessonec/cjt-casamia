@@ -532,6 +532,8 @@ class Bridge:
         self.scan_every = float(c.get("scan_seconds", 30))
         self.max_parallel = int(c.get("max_parallel", 8))
         self.holds = Holds(c.get("hold", []))
+        # the interpreter launchd starts: a stable path (not a versioned one that a package upgrade removes)
+        self.python = expand(c.get("python", sys.executable))
         # cloud chats: off unless cloud_root is set. Keys must live outside any repository.
         self.cloud_root = expand(c["cloud_root"]) if c.get("cloud_root") else None
         self.cloud_keys_dir = expand(c.get("cloud_keys_dir", "~/.local/state/cjt-exec/cloud-keys"))
@@ -1178,7 +1180,7 @@ class Bridge:
     # ---- install help
     def plist(self):
         label = "cjt.casamia.cjt-execd"
-        args = "".join(f"<string>{a}</string>" for a in (sys.executable, os.path.abspath(__file__),
+        args = "".join(f"<string>{a}</string>" for a in (self.python, os.path.abspath(__file__),
                                                          "--config", self.cfg_path))
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
