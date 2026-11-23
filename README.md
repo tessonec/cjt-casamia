@@ -49,8 +49,6 @@ cjt-exec <host> '<command>'          # e.g. cjt-exec mac 'git status'
   3. refuses deleting, privilege, pushing, sending, keys and service changes, and holds them for the owner's OK;
   4. runs the command locally (under `sandbox-exec`) or over ssh, through the host's own wrapper;
   5. logs one line per request.
-- **Holds:** a `[[hold]]` list in the config names further commands that wait for the owner's OK.
-- **Cloud chats** (optional, off by default): signed request files in a synced folder, with one key per chat. They
-  never run anything on the Mac.
 - **Config:** every path comes from a TOML config (see the top of `cjt-execd`).
-- **Tests:** `python3 tests/test_cjt_exec.py` (temporary folders and fakes only).
+- **Tests:** `python3 tests/test_cjt_exec.py` (temporary folders and fakes only), and on macOS
+  `python3 tests/test_sandbox.py` (forbidden reads and writes inside the bridge's sandbox, in a throwaway home).

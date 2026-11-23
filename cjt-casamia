@@ -284,26 +284,13 @@ cmd_auto() {
   esac
 }
 
-# Run in the background from .zshrc at every shell start:
-#  - on a machine that can push (SSH remote), publish repo changes made there right away
-#  - pull at most every 12 h
-#  - apply only when nothing was edited locally
+# Run in the background from .zshrc at every shell start: pull at most every 12 h, and apply only when
+# nothing was edited locally. It never commits and never pushes; that is only done by push, sync and import.
 cmd_autopull() {
   [ -e "$OFF" ] && exit 0
   command -v chezmoi >/dev/null 2>&1 || exit 0
   src=$(chezmoi --no-pager source-path 2>/dev/null) || exit 0
   mkdir -p "$CACHE"; apply=
-  if [ -n "$(git -C "$src" status --porcelain 2>/dev/null)" ] &&
-     git -C "$src" remote get-url origin 2>/dev/null | grep -q '^git@'; then
-    ( cmd_push "auto: $(id -un)@$(hostname) $(date '+%Y-%m-%d %H:%M')" ) >/dev/null 2>&1 && apply=1
-  fi
-  # dev machine only: the public script repository nested in the source folder
-  pub=$src/casamia
-  if [ -d "$pub/.git" ] && [ -n "$(git -C "$pub" status --porcelain 2>/dev/null)" ] &&
-     git -C "$pub" remote get-url origin 2>/dev/null | grep -q '^git@'; then
-    ( git -C "$pub" add -A && git -C "$pub" commit -q -m "auto: $(id -un)@$(hostname) $(date '+%Y-%m-%d %H:%M')" &&
-      { git -C "$pub" pull --rebase -q || true; } && git -C "$pub" push -q -u origin main ) >/dev/null 2>&1
-  fi
   if [ -z "$(find "$STAMP" -mmin -720 2>/dev/null)" ]; then
     touch "$STAMP"
     git -C "$src" pull --ff-only -q >/dev/null 2>&1 && apply=1

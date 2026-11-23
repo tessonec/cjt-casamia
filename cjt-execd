@@ -12,11 +12,6 @@ sandbox as the Mac's user, and for each request:
 Refused commands go to a person (a Milestones request); an approval file lets the bridge run that exact
 command once.
 
-Cloud chats (off unless `cloud_root` is set) leave one signed file per request in <cloud_root>/<name>/out/
-(a synced Drive folder): HMAC-SHA256 with that chat's key from `cloud_keys_dir`, a time no older than
-`cloud_max_age`, an id used once. They are worker `cloud:<name>` for the grants, and never run on the Mac.
-See verify_cloud() for the file format.
-
 Every path comes from the config file (TOML, --config or $CJT_EXEC_CONFIG); nothing private is in this file.
 Needs Python 3.11+ (tomllib). Standard library only.
 
@@ -31,13 +26,10 @@ if sys.version_info < (3, 11):
     sys.exit("cjt-execd needs Python 3.11 or newer (tomllib); run it with Homebrew's python3")
 
 import argparse
-import base64
-import binascii
 import concurrent.futures
 import datetime as dt
 import glob
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -50,9 +42,7 @@ import time
 import tomllib
 
 MB = 1024 * 1024
-LIMITS = {"req": 4096, "cmd": 64 * 1024, "stdin": 20 * MB, "out": 1 * MB, "out_file": 50 * MB, "err": 1 * MB,
-          "cloud_req": 2 * MB}
-CLOUD_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+LIMITS = {"req": 4096, "cmd": 64 * 1024, "stdin": 20 * MB, "out": 1 * MB, "out_file": 50 * MB, "err": 1 * MB}
 RID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,10}-[0-9a-f]{4,16}$")
 HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
 WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,80}$")
@@ -69,45 +59,6 @@ class Refused(Exception):
 
 class Unsafe(Exception):
     pass
-
-
-def verify_cloud(raw, key, rid, max_age, now=None):
-    """Check a cloud chat's signed request; return (meta, command, stdin bytes) or raise Refused.
-
-    The file is: key=value lines (v=1, id=<rid>, time=<UTC ISO>, host=..., optional timeout=, stdin_b64=), an
-    empty line, the command, a newline, and last a line sig=<hex HMAC-SHA256 of everything before it, with the key>.
-    """
-    i = raw.rfind(b"\nsig=")
-    if i < 0:
-        raise Refused("signature", "no sig= line at the end")
-    body, sig = raw[: i + 1], raw[i + 5:].strip().decode("ascii", "replace")
-    want = hmac.new(key, body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, sig.lower()):
-        raise Refused("signature", "wrong signature")
-    text = body.decode("utf-8")
-    head, sep, cmd = text.partition("\n\n")
-    if not sep:
-        raise Refused("request", "no empty line between the fields and the command")
-    meta = {}
-    for line in head.splitlines():
-        k, eq, v = line.partition("=")
-        if not eq or k not in ("v", "id", "time", "host", "timeout", "stdin_b64"):
-            raise Refused("request", f"bad field line {line[:40]!r}")
-        meta[k] = v.strip()
-    if meta.get("v") != "1" or meta.get("id") != rid:
-        raise Refused("request", "v=1 and id=<the file's own id> are needed")
-    try:
-        t = dt.datetime.strptime(meta.get("time", ""), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
-    except ValueError:
-        raise Refused("request", "time=YYYY-MM-DDTHH:MM:SSZ is needed")
-    age = ((now or dt.datetime.now(dt.timezone.utc)) - t).total_seconds()
-    if age > max_age or age < -120:
-        raise Refused("replay", f"the request is {int(age)} s old (at most {max_age} s)")
-    try:
-        data = base64.b64decode(meta.pop("stdin_b64", ""), validate=True)
-    except (binascii.Error, ValueError):
-        raise Refused("request", "stdin_b64 is not base64")
-    return meta, cmd[:-1] if cmd.endswith("\n") else cmd, data
 
 
 # ---------------------------------------------------------------- durations
@@ -453,20 +404,20 @@ def exists_at(dfd, name):
 
 
 class Spool:
-    """A worker folder's .cjt-exec/ (or a cloud chat's folder, sub=""), opened without following any link."""
+    """A worker folder's .cjt-exec/, opened without following any link."""
 
-    def __init__(self, folder, sub=".cjt-exec"):
+    def __init__(self, folder):
         self.folder = folder
-        self.out_path = os.path.join(folder, sub, "out") if sub else os.path.join(folder, "out")
+        self.out_path = os.path.join(folder, ".cjt-exec", "out")
         self.fds = []
         try:
             f = self._keep(open_dir(folder))
-            s = self._keep(open_dir(sub, f)) if sub else f
+            s = self._keep(open_dir(".cjt-exec", f))
             self.out = self._keep(open_dir("out", s))
             self.inn = self._keep(open_dir("in", s))
         except OSError as e:
             self.close()
-            raise Unsafe(f"{folder}: {sub or 'out/in'} is not a plain folder ({e.strerror})")
+            raise Unsafe(f"{folder}: .cjt-exec is not a plain folder ({e.strerror})")
 
     def _keep(self, fd):
         self.fds.append(fd)
@@ -522,6 +473,7 @@ class Bridge:
         self.remote_shell = c.get("remote_shell", "bash")
         self.local_shell = c.get("local_shell", "/bin/bash")
         self.mac_sandbox = bool(c.get("mac_sandbox", True))
+        self.secret = [expand(p) for p in c.get("secret", [])] + [self.log_dir, self.approvals_dir]   # never read
         self.protect = [expand(p) for p in c.get("protect", [])] + [
             self.log_dir, self.approvals_dir, os.path.dirname(self.cfg_path),
             os.path.expanduser("~/Library/LaunchAgents")]
@@ -534,11 +486,6 @@ class Bridge:
         self.holds = Holds(c.get("hold", []))
         # the interpreter launchd starts: a stable path (not a versioned one that a package upgrade removes)
         self.python = expand(c.get("python", sys.executable))
-        # cloud chats: off unless cloud_root is set. Keys must live outside any repository.
-        self.cloud_root = expand(c["cloud_root"]) if c.get("cloud_root") else None
-        self.cloud_keys_dir = expand(c.get("cloud_keys_dir", "~/.local/state/cjt-exec/cloud-keys"))
-        self.cloud_max_age = parse_duration(c.get("cloud_max_age", "10m"))
-        self.cloud_settle = float(c.get("cloud_settle_seconds", 5))
         self.local_path = c.get("local_path", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         self.lock = threading.Lock()
         self.dry = False                 # --check: write nothing at all
@@ -655,17 +602,22 @@ class Bridge:
             return self.host_sems[host]
 
     # ---- the Mac's own sandbox
-    def sb_profile(self, mode):
-        def q(p):
-            return '"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    def sb_profile(self, mode, folder):
+        """The sandbox-exec profile for one command of the worker whose folder this is."""
+        def sub(*paths):              # the kernel compares real paths: name each path and where it leads
+            names = dict.fromkeys(n for p in paths for n in (p, os.path.realpath(p)))
+            return " ".join('(subpath "' + n.replace("\\", "\\\\").replace('"', '\\"') + '")' for n in names)
         home = os.path.expanduser("~")
-        secret = [f"(subpath {q(home + '/.ssh')})", f"(subpath {q(home + '/Library/Keychains')})",
-                  f"(subpath {q(self.cloud_keys_dir)})",
-                  r'(regex #"/\.env(\.[^/]*)?$")', r'(regex #"\.(key|pem|p12)$")',
-                  r'(regex #"/credentials[^/]*$")', r'(regex #"token[^/]*\.json$")']
-        lines = ["(version 1)", "(allow default)",
-                 "(deny file-read* file-write* " + " ".join(secret) + ")",
-                 "(deny file-write* " + " ".join(f"(subpath {q(p)})" for p in self.protect) + ")"]
+        patterns = [r'(regex #"/\.env(\.[^/]*)?$")', r'(regex #"\.(key|pem|p12)$")',
+                    r'(regex #"/credentials[^/]*$")', r'(regex #"token[^/]*\.json$")']
+        lines = ["(version 1)", "(allow default)"]
+        if self.roots:                # other workers' folders: everything under the roots but the caller's own
+            lines.append(f"(deny file-read-data file-write* (require-all (require-any {sub(*self.roots)}) "
+                         f"(require-not (require-any {sub(folder)}))))")
+        lines += [r'(deny file-read-data file-write* (regex #"/\.cjt-exec(/|$)"))',     # requests and answers
+                  f"(deny file-read* file-write* {sub(home + '/.ssh', home + '/Library/Keychains', *self.secret)} "
+                  + " ".join(patterns) + ")",
+                  f"(deny file-write* {sub(*self.protect)})"]
         if mode == "read":
             lines.append('(deny file-write* (require-not (require-any (literal "/dev/null") '
                          '(regex #"^/dev/(fd/|tty|stdout|stderr)"))))')
@@ -680,7 +632,7 @@ class Bridge:
             else:
                 argv = [self.local_shell, "-c", cmd]
             if self.mac_sandbox:
-                argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile(mode)] + argv
+                argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile(mode, folder)] + argv
             local_cwd = folder
             if cwd:
                 c = os.path.realpath(os.path.join(folder, os.path.expanduser(cwd)))
@@ -825,7 +777,7 @@ class Bridge:
             with self.lock:
                 self.inflight.discard((folder, rid))
 
-    def run_request(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, approved_by=None, cloud=None):
+    def run_request(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, approved_by=None):
         if not cmd.strip():
             raise Refused("request", "empty command")
         only_read = ""
@@ -847,7 +799,7 @@ class Bridge:
             try:
                 check_run(cmd, holds=self.holds)
             except Refused as e:
-                self.to_owner(sp, rid, worker, host, mode, check, meta, cmd, data, start, e, cloud)
+                self.to_owner(sp, rid, worker, host, mode, check, meta, cmd, data, start, e)
                 return
         detach = meta.get("detach") == "1"
         if detach and (mode != "run" or h["local"]):
@@ -905,87 +857,11 @@ class Bridge:
         self.answer(sp, rid, status, code, out=out)
         self.log(start, worker, j["host"], "read", "owner ok", f"job {job}: {code}", rid, "job")
 
-    # ---- cloud chats: signed requests in a synced Drive folder, <cloud_root>/<name>/out|in
-    def cloud_folders(self):
-        if not self.cloud_root:
-            return []
-        try:
-            it = list(os.scandir(self.cloud_root))
-        except OSError:
-            return []
-        return sorted(e.name for e in it if CLOUD_NAME_RE.match(e.name) and e.is_dir(follow_symlinks=False))
-
-    def cloud_waiting(self, name):
-        try:
-            with Spool(os.path.join(self.cloud_root, name), sub="") as sp:
-                found = []
-                for n in os.listdir(sp.out):
-                    if not (n.endswith(".req") and RID_RE.match(n[:-4])):
-                        continue           # Drive's own "(1)" copies and partial files are not requests
-                    st = os.stat(n, dir_fd=sp.out, follow_symlinks=False)
-                    if time.time() - st.st_mtime >= self.cloud_settle:      # let Drive finish writing it
-                        found.append(n[:-4])
-                return found
-        except (Unsafe, OSError):
-            return []
-
-    def handle_cloud(self, name, rid):
-        start = now_iso()
-        worker, host, mode, cmd = f"cloud:{name}", None, None, ""
-        folder = os.path.join(self.cloud_root, name)
-        try:
-            with Spool(folder, sub="") as sp:
-                try:
-                    try:
-                        raw = read_at(sp.out, f"{rid}.req", LIMITS["cloud_req"])
-                    except (Unsafe, OSError) as e:
-                        raise Refused("request", f"cannot read the request safely ({e})")
-                    finally:
-                        try:
-                            os.unlink(f"{rid}.req", dir_fd=sp.out)
-                        except OSError:
-                            pass
-                    try:
-                        with open(os.path.join(self.cloud_keys_dir, name), "rb") as f:
-                            key = f.read().strip()
-                    except OSError:
-                        raise Refused("who", f"no key for {worker}")
-                    if len(key) < 32:
-                        raise Refused("who", f"the key of {worker} is too short")
-                    try:
-                        meta, cmd, data = verify_cloud(raw, key, rid, self.cloud_max_age)
-                    except UnicodeDecodeError:
-                        raise Refused("request", "not UTF-8")
-                    keep = os.path.join(self.log_dir, "requests", rid)
-                    try:
-                        os.makedirs(keep, mode=0o700)
-                    except FileExistsError:
-                        raise Refused("replay", "this request id was seen before")
-                    with open(os.path.join(keep, "req"), "wb") as f:
-                        f.write(raw)
-                    host = meta.get("host", "")
-                    if not HOST_RE.match(host):
-                        raise Refused("host", f"not a host name: {host!r}")
-                    if host == "mac":
-                        raise Refused("host", "cloud chats never run commands on the Mac")
-                    mode, check = self.grant_mode(worker, host)
-                    self.run_request(sp, rid, worker, host, mode, check, meta, cmd, data, start, cloud=name)
-                except Refused as e:
-                    self.answer(sp, rid, "refused", EXIT_REFUSED, f"{e.rule}: {e.why}")
-                    self.log(start, worker, host, mode, "cloud", f"REFUSED {e.rule}: {e.why}", rid, cmd)
-        except Unsafe as e:
-            self.log(start, worker, host, mode, "-", f"REFUSED spool: {e}", rid, cmd)
-        except Exception as e:
-            self.log(start, worker, host, mode, "-", f"ERROR {type(e).__name__}: {e}", rid, cmd)
-        finally:
-            with self.lock:
-                self.inflight.discard(("cloud", name, rid))
-
     # ---- refused commands go to a person
-    def to_owner(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, why, cloud=None):
+    def to_owner(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, why):
         pend = os.path.join(self.log_dir, "pending", rid + ".json")
         with open(pend, "w") as f:
-            json.dump({"rid": rid, "folder": sp.folder, "cloud": cloud, "worker": worker, "host": host, "meta": meta,
+            json.dump({"rid": rid, "folder": sp.folder, "worker": worker, "host": host, "meta": meta,
                        "cmd": cmd, "stdin_sha256": hashlib.sha256(data).hexdigest(), "rule": why.rule,
                        "why": why.why, "time": start}, f, indent=1)
         if data:
@@ -1050,22 +926,16 @@ class Bridge:
             os.rename(pend, os.path.join(done, rid + ".json"))
             if os.path.exists(pend[:-5] + ".in"):
                 os.rename(pend[:-5] + ".in", os.path.join(done, rid + ".in"))
-            cloud = p.get("cloud")
-            with Spool(p["folder"], sub="" if cloud else ".cjt-exec") as sp:
+            with Spool(p["folder"]) as sp:
                 try:
-                    if cloud:                       # a cloud chat: its key must still exist (deleting it revokes)
-                        worker = p["worker"]
-                        if not os.path.isfile(os.path.join(self.cloud_keys_dir, cloud)):
-                            raise Refused("who", f"the key of {worker} was removed since the request")
-                    else:
-                        worker = self.owner(sp.out_path)
-                        if worker != p["worker"]:
-                            raise Refused("who", "the folder's owner changed since the request")
+                    worker = self.owner(sp.out_path)
+                    if worker != p["worker"]:
+                        raise Refused("who", "the folder's owner changed since the request")
                     mode, check = self.grant_mode(worker, p["host"])
                     if mode != "run":
                         raise Refused("grant", "the run grant has ended since the request")
                     self.run_request(sp, rid, worker, p["host"], mode, check, p["meta"], p["cmd"], data, start,
-                                     approved_by=by, cloud=cloud)
+                                     approved_by=by)
                 except Refused as e:
                     self.answer(sp, rid, "refused", EXIT_REFUSED, f"{e.rule}: {e.why}")
                     self.log(start, p["worker"], p["host"], "run", "approval", f"REFUSED {e.rule}: {e.why}",
@@ -1129,11 +999,9 @@ class Bridge:
                             os.unlink(p)
                 except OSError:
                     pass
-        spools = [(f, ".cjt-exec") for f in self.spools] + \
-                 [(os.path.join(self.cloud_root, n), "") for n in self.cloud_folders()]
-        for folder, sub in spools:
+        for folder in self.spools:
             try:
-                with Spool(folder, sub=sub) as sp:
+                with Spool(folder) as sp:
                     for n in os.listdir(sp.inn):
                         st = os.stat(n, dir_fd=sp.inn, follow_symlinks=False)
                         if (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)) and st.st_mtime < limit:
@@ -1154,14 +1022,6 @@ class Bridge:
                         continue
                     self.inflight.add(key)
                 self.pool.submit(self.handle, folder, rid)
-        for name in self.cloud_folders():
-            for rid in self.cloud_waiting(name):
-                key = ("cloud", name, rid)
-                with self.lock:
-                    if key in self.inflight:
-                        continue
-                    self.inflight.add(key)
-                self.pool.submit(self.handle_cloud, name, rid)
         self.check_approvals()
         if t - self.last_clean >= 3600:
             self.clean()
