@@ -5,7 +5,8 @@
 # (<folder>/.cjt-exec/out/) and waits for the bridge's answer (<folder>/.cjt-exec/in/). The bridge
 # knows who is asking from that folder, checks the grant and the refusals, runs the command and logs it.
 #
-#   cjt-exec [-t TIME] [-o FILE] [-d] [-n] HOST 'COMMAND'
+#   cjt-exec [-C DIR] [-t TIME] [-o FILE] [-d] [-n] HOST 'COMMAND'
+#        -C DIR    run in DIR: on mac relative to your folder (e.g. a repository to push from); on a server a path there
 #        -t TIME   timeout (90s, 10m, 2h; the host's own limit wins)
 #        -o FILE   write stdout to .cjt-exec/in/FILE (up to 50 MB) instead of printing it (1 MB)
 #        -d        long job: runs in a named tmux session on the host; prints the job id
@@ -23,7 +24,7 @@ set -eu
 
 say() { printf 'cjt-exec: %s\n' "$*" >&2; }
 die() { say "$*"; exit 125; }
-usage() { sed -n '2,24s/^# \{0,1\}//p' "$0" >&2; exit 125; }
+usage() { sed -n '2,23s/^# \{0,1\}//p' "$0" >&2; exit 125; }
 
 folder() {
   if [ -n "${CJT_EXEC_DIR:-}" ]; then printf '%s\n' "$CJT_EXEC_DIR"; return; fi
@@ -108,9 +109,10 @@ case ${1:-} in
     die "still no answer for $2" ;;
 esac
 
-timeout=; out=; detach=0; nostdin=0
-while getopts t:o:dn opt; do
+timeout=; out=; detach=0; nostdin=0; cwd=${CJT_EXEC_CWD:-}
+while getopts C:t:o:dn opt; do
   case $opt in
+    C) cwd=$OPTARG ;;
     t) timeout=$OPTARG; seconds "$timeout" >/dev/null ;;
     o) out=$OPTARG ;;
     d) detach=1 ;;
@@ -123,9 +125,8 @@ shift $((OPTIND - 1))
 host=$1; cmd=$2
 case $host in *[!a-z0-9.-]*|"") die "not a host name: $host" ;; esac
 case $out in *[!A-Za-z0-9._-]*) die "-o takes a plain file name" ;; esac
-cwd=${CJT_EXEC_CWD:-}
 case $cwd in *'
-'*) die "CJT_EXEC_CWD may not contain a newline" ;; esac
+'*) die "the working folder may not contain a newline" ;; esac
 
 id=$(newid)
 printf '%s' "$cmd" > "$SPOOL/out/$id.cmd"

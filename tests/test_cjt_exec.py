@@ -325,9 +325,7 @@ class TestBridge(unittest.TestCase):
         return repo
 
     def push(self, folder, repo, command):
-        os.environ["CJT_EXEC_CWD"] = os.path.relpath(repo, folder)
-        self.addCleanup(os.environ.pop, "CJT_EXEC_CWD", None)
-        return self.e.client(folder, "-n", "mac", command)
+        return self.e.client(folder, "-n", "-C", os.path.relpath(repo, folder), "mac", command)
 
     def ssh_calls(self):
         return get(self.e.git_ssh_log).splitlines() if os.path.exists(self.e.git_ssh_log) else []
