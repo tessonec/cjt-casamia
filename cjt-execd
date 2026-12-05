@@ -474,6 +474,7 @@ class Bridge:
         self.local_shell = c.get("local_shell", "/bin/bash")
         self.mac_sandbox = bool(c.get("mac_sandbox", True))
         self.secret = [expand(p) for p in c.get("secret", [])] + [self.log_dir, self.approvals_dir]   # never read
+        self.agent_sockets = [expand(p) for p in c.get("agent_sockets", [])]   # other key agents' sockets, if any
         self.protect = [expand(p) for p in c.get("protect", [])] + [
             self.log_dir, self.approvals_dir, os.path.dirname(self.cfg_path),
             os.path.expanduser("~/Library/LaunchAgents")]
@@ -618,6 +619,14 @@ class Bridge:
                   f"(deny file-read* file-write* {sub(home + '/.ssh', home + '/Library/Keychains', *self.secret)} "
                   + " ".join(patterns) + ")",
                   f"(deny file-write* {sub(*self.protect)})"]
+        # the SSH agent: no connection to its socket, and no listing of where macOS keeps it (commands get no
+        # SSH_AUTH_SOCK either, see execute). A command could otherwise use the keys without reading them.
+        agent = [r'(regex #"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners$")']
+        for p in [os.environ.get("SSH_AUTH_SOCK", "")] + self.agent_sockets:
+            for n in dict.fromkeys(x for x in (p, os.path.realpath(p) if p else "") if x):
+                agent.append('(literal "' + n.replace("\\", "\\\\").replace('"', '\\"') + '")')
+        lines += ["(deny network-outbound " + " ".join(agent) + ")",
+                  r'(deny file-read-data (regex #"^/private/tmp/com\.apple\.launchd\.[^/]+(/|$)"))']
         if mode == "read":
             lines.append('(deny file-write* (require-not (require-any (literal "/dev/null") '
                          '(regex #"^/dev/(fd/|tty|stdout|stderr)"))))')
@@ -651,8 +660,11 @@ class Bridge:
             remote = shlex.join(["tmux", "new-session", "-d", "-s", session, script])
         return [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", h["ssh"], "--", remote], None
 
-    def execute(self, argv, cwd, stdin, timeout, out_path, err_path):
+    def execute(self, argv, cwd, stdin, timeout, out_path, err_path, local=False):
         env = dict(os.environ, PATH=self.local_path)
+        if local:                     # commands on the Mac never learn where the SSH agent is; ssh to servers needs it
+            for k in ("SSH_AUTH_SOCK", "SSH_AGENT_PID"):
+                env.pop(k, None)
         with open(out_path, "wb") as fo, open(err_path, "wb") as fe:
             try:
                 p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=fe,
@@ -815,7 +827,7 @@ class Bridge:
         out_path = os.path.join(self.log_dir, "out", rid + ".out")
         err_path = os.path.join(self.log_dir, "out", rid + ".err")
         with self.sem(h["name"], h["concurrent"]):     # one limit per server, whatever name was used
-            code, status = self.execute(argv, local_cwd, data, timeout, out_path, err_path)
+            code, status = self.execute(argv, local_cwd, data, timeout, out_path, err_path, local=h["local"])
         with open(out_path, "rb") as f:
             out = f.read(LIMITS["out_file"] + 1 if out_name else LIMITS["out"] + 1)
         with open(err_path, "rb") as f:

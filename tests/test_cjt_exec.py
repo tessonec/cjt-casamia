@@ -299,6 +299,14 @@ class TestBridge(unittest.TestCase):
         self.assertEqual((code, out), (0, b""), err)
         self.assertEqual(get(os.path.join(self.e.w2, ".cjt-exec", "in", "res.json")), '{"a": 1}\n')
 
+    def test_mac_commands_get_no_ssh_agent(self):
+        os.environ["SSH_AUTH_SOCK"] = "/nonexistent/agent.sock"      # the bridge's own environment
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "printenv SSH_AUTH_SOCK SSH_AGENT_PID; echo end")
+        self.assertEqual((code, out), (0, b"end\n"), err)            # Mac command: no agent address
+        code, out, err = self.e.client(self.e.w2, "-n", "srv1", "printenv SSH_AUTH_SOCK")
+        self.assertEqual((code, out), (0, b"/nonexistent/agent.sock\n"), err)   # ssh to a server keeps it
+
     def test_timeout(self):
         t = time.time()
         code, _, err = self.e.client(self.e.w2, "-n", "-t", "1s", "mac", "sleep 30")

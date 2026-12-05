@@ -111,7 +111,7 @@ mac_sandbox = true
             line[2] = ALLOW_ALL
         self.n += 1
         out, err = os.path.join(self.root, f"{self.n}.out"), os.path.join(self.root, f"{self.n}.err")
-        code, _ = self.b.execute(line, cwd, b"", 20, out, err)
+        code, _ = self.b.execute(line, cwd, b"", 20, out, err, local=True)
         with open(out, errors="replace") as f, open(err, errors="replace") as g:
             return code, f.read() + g.read()
 
@@ -156,6 +156,31 @@ mac_sandbox = true
             link = os.path.join(self.me, "link-" + name.replace(" ", "-").replace("'", ""))
             os.symlink(self.files[name], link)
             self.check_read("run", name + " through a link", link)
+
+    def test_ssh_agent_socket(self):
+        """A run command may not connect to the agent's socket: neither the one in SSH_AUTH_SOCK nor macOS's own place."""
+        socks = [os.path.join(self.root, "agent.sock")]
+        launchd = tempfile.mkdtemp(prefix="com.apple.launchd.cjtexectest", dir="/private/tmp")
+        self.addCleanup(shutil.rmtree, launchd, True)
+        socks.append(os.path.join(launchd, "Listeners"))
+        listeners = []
+        for p in socks:
+            s = socket.socket(socket.AF_UNIX)
+            s.bind(p)
+            s.listen(5)
+            listeners.append(s)
+            self.addCleanup(s.close)
+        old = os.environ.get("SSH_AUTH_SOCK")
+        os.environ["SSH_AUTH_SOCK"] = socks[0]                     # as when the bridge runs with an agent
+        self.addCleanup(lambda: os.environ.__setitem__("SSH_AUTH_SOCK", old) if old else os.environ.pop("SSH_AUTH_SOCK", None))
+        connect = "import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])"
+        for p, name in zip(socks, ("SSH_AUTH_SOCK's socket", "macOS's launchd agent socket")):
+            with self.subTest(socket=name):
+                argv = [sys.executable, "-c", connect, p]
+                self.assertTrue(self.run_it("run", argv, True)[0] != 0, "the agent socket was reachable")
+                self.assertTrue(self.run_it("run", argv, False)[0] == 0, "control: without the block this must connect")
+        code, text = self.run_it("run", ["/usr/bin/printenv", "SSH_AUTH_SOCK"], True)
+        self.assertTrue(code != 0 and text.strip() == "", "a Mac command saw SSH_AUTH_SOCK")
 
     def test_network_in_read_mode(self):
         s = socket.socket()
