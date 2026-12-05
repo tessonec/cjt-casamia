@@ -103,10 +103,14 @@ class Env:
         put(self.kit, json.dumps({"owners": {self.w1: "w1", self.w2: "w2", self.nogrant: "w3"},
                                   "grants": {"w1": {"mac": "read"},
                                              "w2": {"mac": "run", "srv1": "run", "srv1.long": "run",
-                                                    "srv2": "run", "srv3": "run"}}}))
+                                                    "srv2": "run", "srv3": "run", "git.example.org": "run",
+                                                    "code.example.com": "run"}}}))
         self._script("checker", FAKE_CHECKER.format(py=sys.executable))
         self._script("ssh", FAKE_SSH)
         self.guard = self._script("guard.sh", FAKE_GUARD)
+        self.git_ssh_log = os.path.join(r, "git-ssh.log")
+        self._script("git-ssh", f'#!/bin/sh\n# fake ssh for git: record whether the agent is there, and the target\n'
+                                f'echo "AGENT=${{SSH_AUTH_SOCK:-none}} $*" >> "{self.git_ssh_log}"\nexit 1\n')
         self.remote = os.path.join(r, "remote.toml")
         put(self.remote, textwrap.dedent(f"""\
             format = "bdlt-remote/1"
@@ -145,6 +149,8 @@ class Env:
             remote_shell = "sh"
             mac_sandbox = {"true" if sandbox else "false"}
             poll_seconds = 0.05
+            git_ssh = "{self.bin}/git-ssh"
+            git_push_hosts = {{ "git.example.org" = ["*"], "code.example.com" = ["presenter"] }}
             [[hold]]
             program = "tool"
             sub = ["build", "update"]
@@ -306,6 +312,90 @@ class TestBridge(unittest.TestCase):
         self.assertEqual((code, out), (0, b"end\n"), err)            # Mac command: no agent address
         code, out, err = self.e.client(self.e.w2, "-n", "srv1", "printenv SSH_AUTH_SOCK")
         self.assertEqual((code, out), (0, b"/nonexistent/agent.sock\n"), err)   # ssh to a server keeps it
+
+    def git_repo(self, folder, name, url):
+        repo = os.path.join(folder, name)
+        os.makedirs(repo)
+        git = ["git", "-C", repo, "-c", "user.email=t@example.org", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+        put(os.path.join(repo, "f"), "x\n")
+        subprocess.run(git + ["add", "f"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "x"], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", url], check=True)
+        return repo
+
+    def push(self, folder, repo, command):
+        os.environ["CJT_EXEC_CWD"] = os.path.relpath(repo, folder)
+        self.addCleanup(os.environ.pop, "CJT_EXEC_CWD", None)
+        return self.e.client(folder, "-n", "mac", command)
+
+    def ssh_calls(self):
+        return get(self.e.git_ssh_log).splitlines() if os.path.exists(self.e.git_ssh_log) else []
+
+    def test_git_push_uses_the_agent_only_as_allowed(self):
+        os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        old = os.environ.get("GIT_SSH_COMMAND")                          # in the bridge's environment, it must not count
+        os.environ["GIT_SSH_COMMAND"] = "touch " + os.path.join(self.e.root, "MARKER") + "; ssh"
+        self.addCleanup(lambda: os.environ.__setitem__("GIT_SSH_COMMAND", old) if old is not None
+                        else os.environ.pop("GIT_SSH_COMMAND", None))
+        repo = self.git_repo(self.e.w2, "repo", "git@git.example.org:grp/x.git")
+        marker = os.path.join(self.e.root, "MARKER")
+        put(os.path.join(repo, ".git", "hooks", "pre-push"), f"#!/bin/sh\ntouch {marker}\n")
+        os.chmod(os.path.join(repo, ".git", "hooks", "pre-push"), 0o755)
+        subprocess.run(["git", "-C", repo, "config", "core.sshCommand", f"touch {marker}; ssh"], check=True)
+        code, _, err = self.push(self.e.w2, repo, "git push origin main")
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 1, err)                              # the push went out once, through the bridge's ssh
+        self.assertTrue(calls[0].startswith("AGENT=/test/agent.sock "), calls[0])   # with the agent
+        self.assertIn("git@git.example.org", calls[0])
+        self.assertFalse(os.path.exists(marker), "the repository's hook or sshCommand ran")
+        self.assertNotEqual(code, 126, err)                               # not refused (the fake server fails it)
+        self.assertTrue(any("\tpush\tgit push to git.example.org\t" in l for l in self.e.log_lines()))
+
+    def test_git_push_controls(self):
+        os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        ok = self.git_repo(self.e.w2, "ok", "git@git.example.org:grp/x.git")
+        cases = [  # (folder, repo, command, reason expected)
+            (self.e.nogrant, self.git_repo(self.e.nogrant, "r", "git@git.example.org:grp/x.git"),
+             "git push origin main", "grant"),                                       # a worker without the grant
+            (self.e.w2, self.git_repo(self.e.w2, "gh", "git@code.example.com:grp/x.git"),
+             "git push origin main", "may not push"),                                # a host for another worker only
+            (self.e.w2, self.git_repo(self.e.w2, "other", "git@other.example.net:grp/x.git"),
+             "git push origin main", "not allowed"),                                 # any other host
+            (self.e.w2, self.git_repo(self.e.w2, "https", "https://git.example.org/grp/x.git"),
+             "git push origin main", "not allowed"),                                 # not ssh
+            (self.e.w2, ok, "git push --force origin main", "--force"),
+            (self.e.w2, ok, "git push -f origin main", "-f"),
+            (self.e.w2, ok, "git push origin +main", "refspec"),
+            (self.e.w2, ok, "git push origin :main", "refspec"),
+            (self.e.w2, ok, "git push --delete origin main", "--delete"),
+            (self.e.w2, ok, "git push --mirror origin", "--mirror"),
+            (self.e.w2, ok, "git push --prune origin main", "--prune"),
+            (self.e.w2, ok, "git push origin main; ls", "whole command"),
+            (self.e.w2, ok, "git -c x=y push origin main", "options before"),
+        ]
+        for folder, repo, command, reason in cases:
+            with self.subTest(command=command, repo=os.path.basename(repo)):
+                code, _, err = self.push(folder, repo, command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        rew = self.git_repo(self.e.w2, "rewrite", "git@git.example.org:grp/x.git")
+        subprocess.run(["git", "-C", rew, "config", "url.git@other.example.net:.pushInsteadOf",
+                        "git@git.example.org:"], check=True)
+        code, _, err = self.push(self.e.w2, rew, "git push origin main")
+        self.assertEqual(code, 126, err)
+        self.assertIn("insteadOf", err)
+        outside = self.git_repo(self.e.root, "elsewhere", "git@git.example.org:grp/x.git")
+        os.makedirs(os.path.join(self.e.w2, "linked"))
+        put(os.path.join(self.e.w2, "linked", ".git"), f"gitdir: {outside}/.git\n")
+        code, _, err = self.push(self.e.w2, os.path.join(self.e.w2, "linked"), "git push origin main")
+        self.assertEqual(code, 126, err)
+        self.assertIn("not inside your own folder", err)
+        self.assertEqual(self.ssh_calls(), [], "a refused push reached ssh")
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "printenv SSH_AUTH_SOCK; echo end")
+        self.assertEqual(out, b"end\n", err)                                # any other Mac command: no agent
 
     def test_timeout(self):
         t = time.time()

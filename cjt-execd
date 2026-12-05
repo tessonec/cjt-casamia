@@ -208,6 +208,49 @@ class Holds:
 NO_HOLDS = Holds()
 
 
+# ---------------------------------------------------------------- git push with the owner's keys (the one exception)
+
+PUSH_OPTS_KEPT = {"-q", "--quiet", "-v", "--verbose", "-n", "--dry-run", "--tags", "--follow-tags", "--atomic",
+                  "--porcelain"}
+PUSH_OPTS_DROPPED = {"-u", "--set-upstream"}     # meaningless when the bridge pushes to the checked URL itself
+REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:/~-]*$")
+REFSPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@{}^~-]*(:[A-Za-z0-9][A-Za-z0-9._/-]*)?$")
+PUSH_URL_RE = re.compile(r"^(?:ssh://git@(?P<h1>[A-Za-z0-9.-]+)(?::\d+)?/|git@(?P<h2>[A-Za-z0-9.-]+):)[A-Za-z0-9._/~-]+$")
+
+
+def parse_git_push(cmd):
+    """None if the command is not a `git push`; else (remote, refspecs, options), or Refused for a push it won't do.
+
+    Only `git push [options] [remote [refspec...]]`, alone: no shell, no git options before `push`, no force, delete,
+    mirror, prune or rewriting refspec (`+x`, `:x`)."""
+    try:
+        tokens = lex(cmd)
+    except Refused:
+        return None
+    if tokens[:2] != ["git", "push"]:
+        if tokens[:1] == ["git"] and "push" in tokens and not any(is_op(t) for t in tokens):
+            raise Refused("push", "git push with options before 'push' (write: git push [options] [remote [refspec]])")
+        return None
+    if any(is_op(t) for t in tokens) or "`" in cmd or "$(" in cmd:
+        raise Refused("push", "git push must be the whole command")
+    opts, pos = [], []
+    for t in tokens[2:]:
+        if t.startswith("-"):
+            if t in PUSH_OPTS_KEPT:
+                opts.append(t)
+            elif t not in PUSH_OPTS_DROPPED:
+                raise Refused("push", f"git push option {t!r} is not allowed (force, delete, mirror, prune ... never)")
+        else:
+            pos.append(t)
+    remote, refspecs = (pos[0] if pos else "origin"), pos[1:]
+    if not REMOTE_RE.match(remote):
+        raise Refused("push", f"not a remote: {remote!r}")
+    for r in refspecs:
+        if not REFSPEC_RE.match(r):
+            raise Refused("push", f"refspec {r!r} is not allowed (no '+', no ':dst' deletes, no odd characters)")
+    return remote, refspecs, opts
+
+
 def check_segment(words, depth, holds=NO_HOLDS):
     words = strip_prefixes(words)
     if not words:
@@ -475,6 +518,10 @@ class Bridge:
         self.mac_sandbox = bool(c.get("mac_sandbox", True))
         self.secret = [expand(p) for p in c.get("secret", [])] + [self.log_dir, self.approvals_dir]   # never read
         self.agent_sockets = [expand(p) for p in c.get("agent_sockets", [])]   # other key agents' sockets, if any
+        # git push with the owner's keys: host -> workers allowed ("*" = any worker with a run grant on that host)
+        self.git_push_hosts = {h: list(w) for h, w in c.get("git_push_hosts", {}).items()}
+        self.git = expand(c.get("git", "/usr/bin/git"))
+        self.git_ssh = expand(c.get("git_ssh", c.get("ssh", "/usr/bin/ssh")))
         self.protect = [expand(p) for p in c.get("protect", [])] + [
             self.log_dir, self.approvals_dir, os.path.dirname(self.cfg_path),
             os.path.expanduser("~/Library/LaunchAgents")]
@@ -603,8 +650,9 @@ class Bridge:
             return self.host_sems[host]
 
     # ---- the Mac's own sandbox
-    def sb_profile(self, mode, folder):
-        """The sandbox-exec profile for one command of the worker whose folder this is."""
+    def sb_profile(self, mode, folder, allow_agent=False):
+        """The sandbox-exec profile for one command of the worker whose folder this is. allow_agent: only for the
+        bridge's own `git push` (ssh then needs ~/.ssh/config, known_hosts and the agent)."""
         def sub(*paths):              # the kernel compares real paths: name each path and where it leads
             names = dict.fromkeys(n for p in paths for n in (p, os.path.realpath(p)))
             return " ".join('(subpath "' + n.replace("\\", "\\\\").replace('"', '\\"') + '")' for n in names)
@@ -616,9 +664,11 @@ class Bridge:
             lines.append(f"(deny file-read-data file-write* (require-all (require-any {sub(*self.roots)}) "
                          f"(require-not (require-any {sub(folder)}))))")
         lines += [r'(deny file-read-data file-write* (regex #"/\.cjt-exec(/|$)"))',     # requests and answers
-                  f"(deny file-read* file-write* {sub(home + '/.ssh', home + '/Library/Keychains', *self.secret)} "
+                  f"(deny file-read* file-write* {sub(*([] if allow_agent else [home + '/.ssh']), home + '/Library/Keychains', *self.secret)} "
                   + " ".join(patterns) + ")",
-                  f"(deny file-write* {sub(*self.protect)})"]
+                  f"(deny file-write* {sub(*self.protect, home + '/.ssh')})"]
+        if allow_agent:
+            return "\n".join(lines)
         # the SSH agent: no connection to its socket, and no listing of where macOS keeps it (commands get no
         # SSH_AUTH_SOCK either, see execute). A command could otherwise use the keys without reading them.
         agent = [r'(regex #"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners$")']
@@ -660,8 +710,11 @@ class Bridge:
             remote = shlex.join(["tmux", "new-session", "-d", "-s", session, script])
         return [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", h["ssh"], "--", remote], None
 
-    def execute(self, argv, cwd, stdin, timeout, out_path, err_path, local=False):
+    def execute(self, argv, cwd, stdin, timeout, out_path, err_path, local=False, no_git_env=False):
         env = dict(os.environ, PATH=self.local_path)
+        if no_git_env:                # GIT_SSH_COMMAND, GIT_SSH, GIT_CONFIG_* ... would beat the push's own -c settings
+            env = {k: v for k, v in env.items() if not k.startswith("GIT_")}
+            env["GIT_TERMINAL_PROMPT"] = "0"
         if local:                     # commands on the Mac never learn where the SSH agent is; ssh to servers needs it
             for k in ("SSH_AUTH_SOCK", "SSH_AGENT_PID"):
                 env.pop(k, None)
@@ -774,6 +827,12 @@ class Bridge:
                     host = meta.get("host", "")
                     if not HOST_RE.match(host):
                         raise Refused("host", f"not a host name: {host!r}")
+                    if host == "mac":
+                        push = parse_git_push(cmd)       # the one Mac command that may use the owner's keys
+                        if push is not None:
+                            mode = "push"
+                            self.git_push(sp, rid, worker, meta, push, cmd, start)
+                            return
                     mode, check = self.grant_mode(worker, host)
                     check = f"{check}; owner {owner_secs:.1f} s"
                     self.run_request(sp, rid, worker, host, mode, check, meta, cmd, data, start)
@@ -868,6 +927,69 @@ class Bridge:
             out = f.read(LIMITS["out"])
         self.answer(sp, rid, status, code, out=out)
         self.log(start, worker, j["host"], "read", "owner ok", f"job {job}: {code}", rid, "job")
+
+    # ---- git push with the owner's keys
+    def git_base(self, repo):
+        """git, with every repository setting that could run code or change the target switched off from the command
+        line (which wins over the repository's own config)."""
+        return [self.git, "-c", "core.hooksPath=/dev/null",
+                "-c", f"core.sshCommand={self.git_ssh} -o BatchMode=yes", "-c", "ssh.variant=ssh",
+                "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-c", "protocol.ssh.allow=always",
+                "-c", "push.gpgSign=false", "-c", "push.recurseSubmodules=no", "-c", "submodule.recurse=false",
+                "-c", "credential.helper=", "-C", repo]
+
+    def git_out(self, repo, *args):
+        env = {k: v for k, v in os.environ.items()          # no GIT_* (they beat -c), and nothing but the push
+               if not k.startswith("GIT_") and k not in ("SSH_AUTH_SOCK", "SSH_AGENT_PID")}   # itself sees the agent
+        env.update(PATH=self.local_path, GIT_TERMINAL_PROMPT="0")
+        p = subprocess.run(self.git_base(repo) + list(args), capture_output=True, text=True, env=env, timeout=60)
+        return p.returncode, p.stdout.strip()
+
+    def git_push(self, sp, rid, worker, meta, push, cmd, start):
+        remote, refspecs, opts = push
+        folder = os.path.realpath(sp.folder)
+        repo = os.path.realpath(os.path.join(folder, os.path.expanduser(meta.get("cwd") or ".")))
+
+        def inside(p):
+            return p == folder or p.startswith(folder + os.sep)
+        if not inside(repo):
+            raise Refused("push", "git push only from your own folder")
+        rc, gitdir = self.git_out(repo, "rev-parse", "--absolute-git-dir")
+        if rc != 0 or not inside(os.path.realpath(gitdir)):
+            raise Refused("push", "the repository is not inside your own folder")
+        alt = os.path.join(gitdir, "objects", "info", "alternates")
+        if os.path.exists(alt) and os.path.getsize(alt) > 0:
+            raise Refused("push", "the repository borrows objects from elsewhere (alternates)")
+        rc, rewrites = self.git_out(repo, "config", "--get-regexp", r"^url\.")
+        if rewrites:
+            raise Refused("push", "url.*.insteadOf / pushInsteadOf in the repository's config (they could redirect the push)")
+        rc, url = self.git_out(repo, "ls-remote", "--get-url", remote)
+        m = PUSH_URL_RE.match(url or "")
+        host = (m.group("h1") or m.group("h2")) if m else ""
+        allowed = self.git_push_hosts.get(host)
+        if not m or allowed is None:
+            raise Refused("push", f"pushing there is not allowed (only ssh to: {', '.join(sorted(self.git_push_hosts)) or 'none'})")
+        if "*" not in allowed and worker not in allowed:
+            raise Refused("push", f"{worker} may not push to {host}")
+        self.grant_mode(worker, host)                        # a named grant for that host, written by the coordinator
+        if not refspecs:
+            rc, branch = self.git_out(repo, "symbolic-ref", "--short", "-q", "HEAD")
+            if rc != 0 or not REFSPEC_RE.match(branch):
+                raise Refused("push", "name what to push (HEAD is not on a branch)")
+            refspecs = [branch]
+        argv = self.git_base(repo) + ["push", *opts, url, *refspecs]
+        if self.mac_sandbox:
+            argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile("run", folder, allow_agent=True)] + argv
+        out_path = os.path.join(self.log_dir, "out", rid + ".out")
+        err_path = os.path.join(self.log_dir, "out", rid + ".err")
+        code, status = self.execute(argv, repo, b"", parse_duration("10m"), out_path, err_path, local=False,
+                                    no_git_env=True)
+        with open(out_path, "rb") as f:
+            out = f.read(LIMITS["out"])
+        with open(err_path, "rb") as f:
+            err = f.read(LIMITS["err"])
+        self.answer(sp, rid, status, code, "" if code == 0 else "git push failed", out=out, err=err)
+        self.log(start, worker, "mac", "push", f"git push to {host}", str(code), rid, cmd)
 
     # ---- refused commands go to a person
     def to_owner(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, why):
