@@ -239,12 +239,17 @@ class TestChecks(unittest.TestCase):
         "echo \"$(sudo ls)\"": "privilege", "x=\"$(rm f)\"": "delete", "cat <(sudo ls)": "privilege",
         "diff <(ls) <(rm x)": "delete", "timeout -s KILL 10 sudo ls": "privilege", "env -u X sudo ls": "privilege",
         "xargs -I {} sudo ls {}": "privilege", "stdbuf -o L rm x": "delete",
+        # jobs that outlive the command, outside the cap and the guard (6 Dec): only -d starts one
+        "tmux new -d -s x 'sleep 1'": "background", "tmux -L s new-session -d x": "background",
+        "tmux send-keys -t x 'rm -rf a' Enter": "background", "tmux run-shell 'x'": "background",
+        "screen -dmS x ./run.sh": "background", "screen -S x -X stuff 'ls\\n'": "background",
+        "at now": "background", "systemd-run --user x": "background",
     }
     ALLOWED = [
         "ls -la", "grep -r rm .", "echo a && echo b | wc -l", "python3 analyse.py --out res.json",
         "tar -x -C code < /dev/stdin", "git log --oneline -5", "git status", "rsync -a a/ b/",
         "curl -s https://example.org/x.json", "systemctl --user status x", "pkill -u me sleep",
-        "nice -n 19 python3 x.py > out.log 2>&1", "echo $(date)", "tmux new -d -s x 'sleep 1'",
+        "nice -n 19 python3 x.py > out.log 2>&1", "echo $(date)", "tmux ls", "tmux has-session -t x", "screen -ls",
         "if [ -f x ]; then cat x; else echo none; fi", "for p in $(pgrep -d ' ' node); do ps -p $p; done",
         "ps -o pid,args -p \"$(pgrep -d, geth)\"", "case $x in a) echo a;; esac", "[[ -n $x ]] && echo y",
         "diff <(ls a) <(ls b)", "timeout 600 python3 x.py", "cat x 2>/dev/null || grep ' y$' z",

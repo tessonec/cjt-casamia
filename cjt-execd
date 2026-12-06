@@ -82,6 +82,10 @@ DELETE = {"rm", "rmdir", "unlink", "shred", "truncate", "srm", "wipe"}
 PRIVILEGE = {"sudo", "su", "doas", "pkexec", "runuser"}
 SEND = {"mail", "mailx", "sendmail", "msmtp", "mutt", "osascript", "nc", "ncat", "netcat", "socat", "telnet"}
 BACKGROUND = {"nohup", "setsid", "disown"}
+DETACHERS = {"at", "batch", "systemd-run", "daemonize", "start-stop-daemon"}
+TMUX_START = {"new", "new-session", "new-window", "neww", "split-window", "splitw", "respawn-pane", "respawnp",
+              "respawn-window", "respawnw", "run-shell", "run", "send-keys", "send", "source-file", "source",
+              "pipe-pane", "pipep", "display-popup", "popup"}
 SHELL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "{", "}", "!", "esac"}
 VALUE_WORDS = {"for", "select", "case"}
 SUBST = ("$(", "<(", ">(")
@@ -454,6 +458,14 @@ def check_segment(words, depth, holds=NO_HOLDS):
         raise Refused("service", "'crontab' (no crontab changes without the owner)")
     if name in ("systemctl", "service") and any(a in SYSTEMD_CHANGE for a in args):
         raise Refused("service", f"'{name}' change")
+    # a job that outlives the command escapes the time cap and, on a server, the host's guard: only -d starts one
+    # (the bridge puts the guard inside its own tmux session)
+    if name in DETACHERS:
+        raise Refused("background", f"'{name}' (use cjt-exec -d for long jobs)")
+    if name == "tmux" and any(a in TMUX_START for a in args):
+        raise Refused("background", "'tmux' starting or feeding a session (use cjt-exec -d for long jobs)")
+    if name == "screen" and any(a == "-X" or re.fullmatch(r"-[a-zA-Z]*[dDm][a-zA-Z]*", a) for a in args):
+        raise Refused("background", "'screen' starting or feeding a session (use cjt-exec -d for long jobs)")
     if name == "killall":
         raise Refused("kill", "'killall'")
     if name == "pkill" and any(a == "-f" or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", a) for a in args):
