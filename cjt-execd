@@ -927,7 +927,9 @@ class Bridge:
         else:
             lines.append(f"(deny file-read* file-write* {sub(home + '/.ssh', home + '/Library/Keychains', *self.secret)} "
                          + " ".join(patterns) + ")")
-        lines.append(f"(deny file-write* {sub(*self.protect, home + '/.ssh')})")
+        # the worker's own Claude settings, skills and hooks: its own sandbox may not write them, so neither may the
+        # bridge on its behalf (6 Dec: a checkout that fell through to the worker's repository wrote .claude/skills/)
+        lines.append(f"(deny file-write* {sub(*self.protect, home + '/.ssh', folder + '/.claude')})")
         if allow_agent:
             return "\n".join(lines)
         # the SSH agent: no connection to its socket, and no listing of where macOS keeps it (commands get no
@@ -1281,21 +1283,45 @@ class Bridge:
         self.log(start, worker, j["host"], "read", "owner ok", f"job {job}: {code}", rid, "job")
 
     # ---- git push with the owner's keys
-    def git_base(self, repo):
+    def git_base(self, repo, exact=False):
         """git, with every repository setting that could run code or change the target switched off from the command
-        line (which wins over the repository's own config)."""
-        return [self.git, "-c", "core.hooksPath=/dev/null",
+        line (which wins over the repository's own config). exact: this folder's own .git and nothing else; git never
+        searches upwards (6 Dec: a half-made build/x/.git let fetch and checkout fall through to the worker's
+        repository)."""
+        base = [self.git, "-c", "core.hooksPath=/dev/null",
                 "-c", f"core.sshCommand={self.git_ssh} -o BatchMode=yes", "-c", "ssh.variant=ssh",
                 "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-c", "protocol.ssh.allow=always",
                 "-c", "push.gpgSign=false", "-c", "push.recurseSubmodules=no", "-c", "submodule.recurse=false",
                 "-c", "credential.helper=", "-C", repo]
+        if exact:
+            base += ["--git-dir", os.path.join(repo, ".git"), "--work-tree", repo]
+        return base
 
-    def git_out(self, repo, *args):
+    def git_out(self, repo, *args, exact=False):
         env = {k: v for k, v in os.environ.items()          # no GIT_* (they beat -c), and nothing but the push
                if not k.startswith("GIT_") and k not in ("SSH_AUTH_SOCK", "SSH_AGENT_PID")}   # itself sees the agent
         env.update(PATH=self.local_path, GIT_TERMINAL_PROMPT="0")
-        p = subprocess.run(self.git_base(repo) + list(args), capture_output=True, text=True, env=env, timeout=60)
+        p = subprocess.run(self.git_base(repo, exact) + list(args), capture_output=True, text=True, env=env,
+                           timeout=60)
         return p.returncode, p.stdout.strip()
+
+    def exact_repo(self, folder, repo, what):
+        """Fetch and checkout work only in a sub-folder's own, whole repository: never in the worker's own repository,
+        never in one git would find by searching upwards, never through a .git file or link that leads elsewhere."""
+        rel = os.path.relpath(repo, folder)
+        if repo == folder:
+            raise Refused(what, f"{what} only in a sub-folder (-C build/<project>), never in your own repository")
+        gd = os.path.join(repo, ".git")
+        if os.path.islink(gd) or not os.path.isdir(gd):
+            raise Refused(what, f"{rel}/.git is not a repository folder of its own")
+        missing = [n for n in ("HEAD", "config", "objects") if not os.path.lexists(os.path.join(gd, n))]
+        if missing:
+            raise Refused(what, f"{rel}/.git is half-made (no {', '.join(missing)}): use a fresh folder name, or ask "
+                                f"Claudio to remove it")
+        rc, top = self.git_out(repo, "rev-parse", "--show-toplevel", exact=True)
+        rc2, gdir = self.git_out(repo, "rev-parse", "--absolute-git-dir", exact=True)
+        if rc or rc2 or os.path.realpath(top) != repo or os.path.realpath(gdir) != os.path.realpath(gd):
+            raise Refused(what, f"{rel} is not a repository of its own")
 
     def own_path(self, sp, rel, what):
         """The real path of `rel` (relative to the worker's folder), refused unless it is inside that folder."""
@@ -1307,20 +1333,22 @@ class Bridge:
             raise Refused(what, "not from .cjt-exec")
         return folder, p
 
-    def checked_remote(self, sp, worker, meta, remote, what, hosts):
+    def checked_remote(self, sp, worker, meta, remote, what, hosts, exact=False):
         """Repository and remote checks shared by push and fetch: return (folder, repo, url, host)."""
         folder, repo = self.own_path(sp, meta.get("cwd"), what)
-        rc, gitdir = self.git_out(repo, "rev-parse", "--absolute-git-dir")
+        if exact:
+            self.exact_repo(folder, repo, what)
+        rc, gitdir = self.git_out(repo, "rev-parse", "--absolute-git-dir", exact=exact)
         gd = os.path.realpath(gitdir) if rc == 0 else ""
         if not gd or not (gd == folder or gd.startswith(folder + os.sep)):
             raise Refused(what, "the repository is not inside your own folder")
         alt = os.path.join(gitdir, "objects", "info", "alternates")
         if os.path.exists(alt) and os.path.getsize(alt) > 0:
             raise Refused(what, "the repository borrows objects from elsewhere (alternates)")
-        rc, rewrites = self.git_out(repo, "config", "--get-regexp", r"^url\.")
+        rc, rewrites = self.git_out(repo, "config", "--get-regexp", r"^url\.", exact=exact)
         if rewrites:
             raise Refused(what, "url.*.insteadOf / pushInsteadOf in the repository's config (they could redirect it)")
-        rc, url = self.git_out(repo, "ls-remote", "--get-url", remote)
+        rc, url = self.git_out(repo, "ls-remote", "--get-url", remote, exact=exact)
         m = PUSH_URL_RE.match(url or "")
         host = (m.group("h1") or m.group("h2")) if m else ""
         allowed = hosts.get(host)
@@ -1371,15 +1399,12 @@ class Bridge:
         folder, repo = self.own_path(sp, meta.get("cwd"), "checkout")
         if repo == folder or not os.path.lexists(os.path.join(repo, ".git")):
             raise Refused("checkout", "only in a repository the fetch made (-C build/<project>)")
-        rc, gitdir = self.git_out(repo, "rev-parse", "--absolute-git-dir")
-        gd = os.path.realpath(gitdir) if rc == 0 else ""
-        if not gd.startswith(folder + os.sep):
-            raise Refused("checkout", "the repository is not inside your own folder")
-        rc, conf = self.git_out(repo, "config", "--local", "--name-only", "--list")
+        self.exact_repo(folder, repo, "checkout")
+        rc, conf = self.git_out(repo, "config", "--local", "--name-only", "--list", exact=True)
         extra = sorted(set(conf.split()) - self.LOCAL_CONFIG_OK) if rc == 0 else ["(unreadable)"]
         if extra:
             raise Refused("checkout", f"the repository's own config has more than git init writes: {', '.join(extra[:5])}")
-        argv = self.git_base(repo) + ["checkout", "-q", "--detach", ref, "--"]
+        argv = self.git_base(repo, exact=True) + ["checkout", "-q", "--detach", ref, "--"]
         if self.mac_sandbox:
             argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile("run", folder)] + argv
         out_path = os.path.join(self.log_dir, "out", rid + ".out")
@@ -1390,7 +1415,7 @@ class Bridge:
             err = f.read(LIMITS["err"])
         out = b""
         if code == 0:
-            rc, head = self.git_out(repo, "rev-parse", "HEAD")
+            rc, head = self.git_out(repo, "rev-parse", "HEAD", exact=True)
             out = f"HEAD={head}\n".encode()
         self.answer(sp, rid, status, code, "" if code == 0 else "git checkout failed", out=out, err=err)
         self.log(start, worker, "mac", "checkout", f"git checkout {ref}", str(code), rid, cmd)
@@ -1413,8 +1438,9 @@ class Bridge:
                     rc, _ = self.git_out(target, "init", "-q", "--template=")
                     if rc != 0:
                         raise Refused("fetch", "could not create the repository there")
-        folder, repo, url, host = self.checked_remote(sp, worker, meta, remote, "fetch", self.git_fetch_hosts)
-        argv = self.git_base(repo) + ["-c", "fetch.recurseSubmodules=no", "-c", "gc.auto=0",
+        folder, repo, url, host = self.checked_remote(sp, worker, meta, remote, "fetch", self.git_fetch_hosts,
+                                                      exact=True)
+        argv = self.git_base(repo, exact=True) + ["-c", "fetch.recurseSubmodules=no", "-c", "gc.auto=0",
                                       "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
                                       "fetch", "--no-recurse-submodules", *opts, url, *refspecs]
         code, status, out, err = self.with_keys(sp, rid, argv, folder, repo, parse_duration("10m"), git=True)

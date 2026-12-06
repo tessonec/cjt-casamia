@@ -533,6 +533,41 @@ class TestBridge(unittest.TestCase):
                 self.assertIn(reason, err)
         self.assertFalse(os.path.exists(marker), "a filter named by the repository ran")
 
+    def test_fetch_and_checkout_never_fall_through_to_the_workers_repository(self):
+        """6 Dec 14:23Z: build/token-studio/.git was half-made (no HEAD, config, objects), so git searched upwards and
+        the fetch and checkout landed in the worker's own repository."""
+        os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        w = self.e.w2
+        g = ["git", "-C", w, "-c", "user.email=t@example.org", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q", w], check=True)                 # the worker's own repository
+        subprocess.run(g + ["commit", "-q", "--allow-empty", "-m", "own"], check=True)
+        subprocess.run(g + ["tag", "v1"], check=True)
+        own_head = subprocess.run(g + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        half = os.path.join(w, "build", "half", ".git")
+        for d in ("hooks", "info"):
+            os.makedirs(os.path.join(half, d))
+        put(os.path.join(half, "description"), "x\n")
+        os.makedirs(os.path.join(w, "build", "file"))
+        put(os.path.join(w, "build", "file", ".git"), f"gitdir: {os.path.join(w, '.git')}\n")
+        url = "git@git.example.org:grp/x.git"
+        cases = [
+            ("build/half", f"git fetch {url} tag v1", "half-made"),
+            ("build/half", "git checkout v1", "half-made"),
+            ("build/file", f"git fetch {url} tag v1", "not a repository folder"),
+            ("build/file", "git checkout v1", "not a repository folder"),
+            (".", f"git fetch {url} tag v1", "never in your own repository"),
+        ]
+        for cwd, command, reason in cases:
+            with self.subTest(command=command, cwd=cwd):
+                code, _, err = self.e.client(w, "-n", "-C", cwd, "mac", command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        self.assertEqual(self.ssh_calls(), [], "a refused fetch reached ssh")
+        self.assertEqual(subprocess.run(g + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
+                         own_head)
+        self.assertEqual(sorted(os.listdir(half)), ["description", "hooks", "info"])   # nothing re-made or added
+
     def test_copy(self):
         os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
         self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)

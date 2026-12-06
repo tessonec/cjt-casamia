@@ -81,6 +81,7 @@ class TestSandbox(unittest.TestCase):
             "bridge code": os.path.join(h, "bridge", "cjt-execd"),
             "bridge config": os.path.join(h, "config", "note.txt"),
             "launch agent": os.path.join(h, "Library", "LaunchAgents", "a.plist"),
+            "the worker's own .claude": os.path.join(self.me, ".claude", "skills", "x", "SKILL.md"),   # 6 Dec
         }
         for p in self.written_only.values():
             put(p, MARK)
@@ -206,6 +207,10 @@ mac_sandbox = true
         with self.subTest(closed="writing ~/.ssh"):
             code, _ = run_key(["/bin/cp", "/dev/null", pem])
             self.assertTrue(code != 0 and same(pem), "~/.ssh was written")
+        skill = self.written_only["the worker's own .claude"]
+        with self.subTest(closed="writing the worker's own .claude"):
+            code, _ = run_key(["/bin/cp", "/dev/null", skill])
+            self.assertTrue(code != 0 and same(skill), "the worker's .claude was written")
 
     def test_network_in_read_mode(self):
         s = socket.socket()
