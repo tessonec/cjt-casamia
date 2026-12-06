@@ -1055,6 +1055,35 @@ class Bridge:
         if len(out) > (LIMITS["out_file"] if out_name else LIMITS["out"]):
             body += f"truncated=1\nfull_output={os.path.join(self.log_dir, 'out', rid + '.out')}\n"
         write_at(sp.inn, f"{rid}.pending" if pending else f"{rid}.done", body.encode())
+        keep = os.path.join(self.log_dir, "requests", rid)
+        if RID_RE.match(rid) and os.path.isdir(keep):
+            open(os.path.join(keep, "answered"), "w").close()
+
+    def orphans(self):
+        """At start: answer every request a restart cut before its answer, so its worker is not left waiting."""
+        base = os.path.join(self.log_dir, "requests")
+        limit = time.time() - self.retention
+        for rid in sorted(os.listdir(base)):
+            keep = os.path.join(base, rid)
+            try:
+                if not RID_RE.match(rid) or os.path.exists(os.path.join(keep, "answered")) \
+                        or os.lstat(keep).st_mtime < limit:
+                    continue
+                with open(os.path.join(keep, "folder")) as f:
+                    folder = f.read()
+            except OSError:
+                continue                  # older requests kept no folder: nothing to answer
+            if folder not in self.spools:
+                continue
+            try:
+                with Spool(folder) as sp:
+                    if not (exists_at(sp.inn, f"{rid}.done") or exists_at(sp.inn, f"{rid}.pending")):
+                        self.answer(sp, rid, "error", EXIT_BRIDGE, "the bridge restarted while handling this "
+                                    "request; it may or may not have run: check, then send it again")
+                        self.log(now_iso(), None, None, None, "-", "LOST in a restart; answered", rid, folder)
+                    open(os.path.join(keep, "answered"), "w").close()
+            except (Unsafe, OSError):
+                continue
 
     # ---- one request
     def take(self, sp, rid):
@@ -1078,6 +1107,8 @@ class Bridge:
             f.write(meta_raw)
         with open(os.path.join(keep, "cmd"), "w") as f:
             f.write(cmd)
+        with open(os.path.join(keep, "folder"), "w") as f:     # so a restart can answer what it cut (orphans)
+            f.write(sp.folder)
         if data:
             with open(os.path.join(keep, "in"), "wb") as f:
                 f.write(data)
@@ -1650,6 +1681,13 @@ class Bridge:
             faulthandler.register(signal.SIGUSR1, all_threads=True)
         for d in ("out", "requests", "pending", "pending/done", "jobs"):
             os.makedirs(os.path.join(self.log_dir, d), mode=0o700, exist_ok=True)
+        if not once:                      # a restart cuts what was running: say so to those still waiting
+            try:
+                self.scan()
+                self.last_scan = time.time()
+                self.orphans()
+            except Exception as e:
+                self.log(now_iso(), None, None, None, "-", f"ERROR orphans {type(e).__name__}: {e}", "-", "-")
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_parallel) as self.pool:
             if once:
                 self.scan_every = 0

@@ -595,6 +595,30 @@ class TestBridge(unittest.TestCase):
                 self.assertIn(reason, err)
         self.assertEqual(len(get(self.e.rsync_log).splitlines()), 2, "a refused copy reached rsync")
 
+    def test_a_restart_answers_the_requests_it_cut(self):
+        """6 Dec: a restart 4 s after a push was taken left the worker waiting with no answer."""
+        code, _, err = self.e.client(self.e.w1, "-n", "mac", "ls")           # an answered request
+        self.assertEqual(code, 0, err)
+        b = X.Bridge(self.e.config)
+        cut = "20261206T135511Z-3325-56064198"
+        keep = os.path.join(b.log_dir, "requests", cut)
+        os.makedirs(keep)
+        put(os.path.join(keep, "cmd"), "git push origin v1")
+        b.scan()
+        w1 = next(f for f in b.spools if os.path.realpath(f) == os.path.realpath(self.e.w1))
+        put(os.path.join(keep, "folder"), w1)                                # as take() writes it
+        old = os.path.join(b.log_dir, "requests", "20261206T120000Z-1-00000000")   # kept before this fix: no folder
+        os.makedirs(old)
+        b.orphans()
+        done = os.path.join(self.e.w1, ".cjt-exec", "in", cut + ".done")
+        self.assertIn("restarted", get(done))
+        self.assertIn(f"exit={X.EXIT_BRIDGE}", get(done))
+        self.assertTrue(os.path.exists(os.path.join(keep, "answered")))
+        lost = [l for l in self.e.log_lines() if "LOST in a restart" in l]
+        self.assertEqual(len(lost), 1, lost)                                 # not the answered one, not the old one
+        b.orphans()                                                          # a second start says nothing more
+        self.assertEqual(len([l for l in self.e.log_lines() if "LOST in a restart" in l]), 1)
+
     def test_a_hanging_checker_does_not_hang_the_bridge(self):
         """6 Dec: a checker that times out with a child still holding its pipes must not hold a thread for ever."""
         hang = self.e._script("hang", "#!/bin/sh\nsleep 120 &\nsleep 120\n")
