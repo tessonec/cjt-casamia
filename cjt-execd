@@ -757,6 +757,7 @@ class Bridge:
         self.copy_targets = {h: [p.rstrip("/") + "/" for p in ps] for h, ps in c.get("copy_targets", {}).items()}
         self.rsync = expand(c.get("rsync", "/usr/bin/rsync"))
         self.key_dir = expand(c.get("key_dir", "~/.ssh"))   # a copy may not hold a hard link to a file here
+        self.held_hosts = set(c.get("held_hosts", []))      # remote.toml names: every command there waits for an OK
         self.git = expand(c.get("git", "/usr/bin/git"))
         self.git_ssh = expand(c.get("git_ssh", c.get("ssh", "/usr/bin/ssh")))
         self.protect = [expand(p) for p in c.get("protect", [])] + [
@@ -1206,6 +1207,12 @@ class Bridge:
             mode, check = "read", f"{check}; read only here"
             h = self.host_info(host, "read")
         argv_read = None
+        if approved_by is None and h["name"] in self.held_hosts:
+            # a host whose login user has sudo (the wrapper's split, 6 Dec): every command, reads included (git can
+            # run programs a repository names), waits for the owner; ordinary work goes to the alias without sudo
+            self.to_owner(sp, rid, worker, host, mode, check, meta, cmd, data, start,
+                          Refused("held host", f"every command on {h['name']} waits for the owner's OK"))
+            return
         if mode == "read":
             try:
                 argv_read = check_read(cmd)
@@ -1743,7 +1750,9 @@ def main():
                           "hold_stop": b.holds.stop, "git_push_hosts": b.git_push_hosts,
                           "git_fetch_hosts": b.git_fetch_hosts, "copy_workers": b.copy_workers,
                           "copy_targets": b.copy_targets,
-                          "copy_targets_not_in_remote_toml": sorted(set(b.copy_targets) - set(hosts))}, indent=1))
+                          "copy_targets_not_in_remote_toml": sorted(set(b.copy_targets) - set(hosts)),
+                          "held_hosts": sorted(b.held_hosts),
+                          "held_hosts_not_in_remote_toml": sorted(b.held_hosts - set(hosts))}, indent=1))
         sys.exit(1 if err else 0)
     else:
         b.serve(once=a.once)

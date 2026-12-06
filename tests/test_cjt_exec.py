@@ -103,7 +103,7 @@ class Env:
         put(self.kit, json.dumps({"owners": {self.w1: "w1", self.w2: "w2", self.nogrant: "w3"},
                                   "grants": {"w1": {"mac": "read"},
                                              "w2": {"mac": "run", "srv1": "run", "srv1.long": "run",
-                                                    "srv2": "run", "srv3": "run", "git.example.org": "run",
+                                                    "srv2": "run", "srv3": "run", "srv4": "run", "git.example.org": "run",
                                                     "code.example.com": "run"}}}))
         self._script("checker", FAKE_CHECKER.format(py=sys.executable))
         self._script("ssh", FAKE_SSH)
@@ -135,6 +135,9 @@ class Env:
             wrapper = ["{self.guard}", "--"]
             [hosts.srv3]
             ssh = "srv3.example"
+            [hosts.srv4]
+            ssh = "srv4.example"
+            wrapper = ["{self.guard}", "--"]
             """))
         self.logs = os.path.join(r, "logs")
         self.approvals = os.path.join(r, "approvals")
@@ -164,6 +167,7 @@ class Env:
             copy_targets = {{ "srv1" = ["deploy/"] }}
             rsync = "{self.bin}/rsync"
             key_dir = "{self.keys}"
+            held_hosts = ["srv4"]
             [[hold]]
             program = "tool"
             sub = ["build", "update"]
@@ -674,6 +678,20 @@ class TestBridge(unittest.TestCase):
         os.makedirs(os.path.join(self.e.w2, "again"))
         self.e.bridge_once()                                   # approved once only
         self.assertEqual(len([l for l in self.e.log_lines() if "APPROVED" in l]), 1)
+
+    def test_held_host_holds_every_command(self):
+        """The wrapper's split (Claudio, 6 Dec): on the user with sudo, even a read waits for the owner."""
+        code, _, err = self.e.client(self.e.w2, "-n", "srv4", "ls")
+        self.assertEqual(code, 76, err)
+        self.assertIn("held host", err)
+        self.assertFalse(os.path.exists(self.e.ssh_log))                     # nothing reached the server
+        rid = [n for n in os.listdir(os.path.join(self.e.w2, ".cjt-exec", "in")) if n.endswith(".pending")][0][:-8]
+        put(os.path.join(self.e.approvals, rid + ".ok"), "approver\n")
+        code, _, err = self.e.client(self.e.w2, "wait", rid)
+        self.assertEqual(code, 0, err)
+        self.assertIn("srv4.example", get(self.e.ssh_log).splitlines())      # ran once, after the OK
+        code, _, err = self.e.client(self.e.w2, "-n", "srv1", "echo free")     # other hosts are not held
+        self.assertEqual(code, 0, err)
 
     def test_server_through_wrapper(self):
         code, out, err = self.e.client(self.e.w2, "-n", "srv1", "echo \"it's $((6*7))\"; exit 5")
