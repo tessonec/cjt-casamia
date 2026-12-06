@@ -409,6 +409,42 @@ SYSTEMCTL_READ = {"status", "show", "cat", "is-active", "is-enabled", "list-unit
 SYSTEMCTL_BAD = ("-H", "--host", "-M", "--machine")
 FIND_BAD = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 GIT_READ = {"status", "log", "diff", "show"}
+# Options allowed in read mode, as {option: takes a value}. Anything else is refused (`ss -K` kills sockets, `ss -p` shows
+# other users' processes, `journalctl --vacuum-*`/`--rotate`/`--flush` change the journal, `-f` never ends).
+SS_LETTERS = set("ltuxna46H")
+SS_LONG = {"--listening", "--tcp", "--udp", "--unix", "--numeric", "--all", "--ipv4", "--ipv6", "--no-header"}
+JOURNAL_OPTS = {"-u": True, "--unit": True, "--user-unit": True, "--user": False, "--since": True, "-S": True,
+                "--until": True, "-U": True, "--utc": False, "--no-pager": False, "-g": True, "--grep": True,
+                "--case-sensitive": True, "-n": True, "--lines": True, "-o": True, "--output": True, "-r": False,
+                "--reverse": False, "-q": False, "--quiet": False, "--no-hostname": False, "-p": True,
+                "--priority": True}
+JOURNAL_OUTPUT = {"short", "short-iso", "short-iso-precise", "short-precise", "short-unix", "cat"}
+LOGINCTL_OPTS = {"-p": True, "--property": True, "--value": False}
+
+
+def check_options(name, args, table):
+    """Check `args` against an option table; return the words that are not options or option values."""
+    words, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if not a.startswith("-"):
+            words.append(a)
+            i += 1
+            continue
+        opt, eq, val = a.partition("=")
+        if opt not in table and len(a) > 2 and not a.startswith("--") and a[:2] in table and table[a[:2]]:
+            opt, eq, val = a[:2], "=", a[2:]          # `-n20`, `-uX`
+        if opt not in table or (eq and not table[opt]):
+            raise Refused("read", f"'{name} {a}' is not allowed in read mode")
+        if table[opt] and not eq:
+            if i + 1 >= len(args):
+                raise Refused("read", f"'{name} {a}' needs a value")
+            val = args[i + 1]
+            i += 1
+        if opt in ("-o", "--output") and val not in JOURNAL_OUTPUT:
+            raise Refused("read", f"'{name} -o {val}' is not allowed in read mode")
+        i += 1
+    return words
 
 
 def check_read(cmd):
@@ -436,6 +472,21 @@ def check_read(cmd):
         verbs = [a for a in args if not a.startswith("-")]
         if not verbs or verbs[0] not in SYSTEMCTL_READ or any(a.startswith(SYSTEMCTL_BAD) for a in args):
             raise Refused("read", f"systemctl in read mode: {', '.join(sorted(SYSTEMCTL_READ))}; no -H or -M")
+    elif name == "ss":
+        for a in args:
+            if a.startswith("--") and a not in SS_LONG:
+                raise Refused("read", f"'ss {a}' is not allowed in read mode (no -p, -K, -D, -F, -e)")
+            if a.startswith("-") and not a.startswith("--") and not set(a[1:]) <= SS_LETTERS:
+                raise Refused("read", f"'ss {a}': read mode allows only -{''.join(sorted(SS_LETTERS))}")
+    elif name == "journalctl":
+        if check_options(name, args, JOURNAL_OPTS):
+            raise Refused("read", "journalctl in read mode: options only (a unit with -u)")
+        if not any(a.startswith(("-u", "--unit", "--user-unit")) for a in args):
+            raise Refused("read", "journalctl in read mode needs a unit (-u or --user-unit)")
+    elif name == "loginctl":
+        words = check_options(name, args, LOGINCTL_OPTS)
+        if not words or words[0] != "show-user":
+            raise Refused("read", "loginctl in read mode: only 'loginctl show-user <user> [-p X] [--value]'")
     elif name == "tmux":
         if args not in (["ls"], ["list-sessions"]):
             raise Refused("read", "tmux in read mode: only 'tmux ls'")

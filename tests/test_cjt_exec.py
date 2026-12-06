@@ -253,13 +253,25 @@ class TestChecks(unittest.TestCase):
         self.assertEqual(X.check_read("ls -la 'a b'"), ["ls", "-la", "a b"])
         self.assertEqual(X.check_read("grep -E 'a|b' f"), ["grep", "-E", "a|b", "f"])
         for cmd in ("pgrep -d, -x geth", "readlink -f /proc/1/cwd", "realpath x", "systemctl status x",
-                    "systemctl --user show -p ExecStart x", "systemctl cat x.service", "grep ' refs/heads/main$' f"):
+                    "systemctl --user show -p ExecStart x", "systemctl cat x.service", "grep ' refs/heads/main$' f",
+                    "ss -ltn", "ss -l -t -n 'sport = :9556'", "ss --listening --tcp --numeric -H",
+                    "journalctl -u x --since '2026-12-05 10:00' --until '2026-12-05 11:00' --utc --no-pager "
+                    "--grep 'GET /health' -n 50", "journalctl --user-unit x -n20 -o short-iso",
+                    "journalctl --unit=x --since=today -q", "loginctl show-user bdlt -p Linger",
+                    "loginctl show-user bdlt --property=Linger --value",
+                    "grep -E ':(0050|2553) [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"):
             with self.subTest(read_ok=cmd):
                 X.check_read(cmd)
         for cmd in ("ls | head", "ls > f", "rm x", "git -c x=y log", "git log --output=f", "git push",
                     "find . -delete", "find . -exec ls ;", "nvidia-smi -r", "tmux kill-server",
                     "/bin/ls", "cat ~/.ssh/id_rsa", "python3 x.py", "systemctl restart x", "systemctl -H h status x",
-                    "systemctl", "pkill x", "ps -p $(pgrep x)", "for p in 1; do ls; done"):
+                    "systemctl", "pkill x", "ps -p $(pgrep x)", "for p in 1; do ls; done",
+                    "ss -ltnp", "ss -K dst 1.2.3.4", "ss --processes", "ss -D f", "ss -F f", "ss -e",
+                    "journalctl --vacuum-size=1M", "journalctl --rotate", "journalctl --flush", "journalctl -u x -f",
+                    "journalctl", "journalctl -n 5", "journalctl -u x -o export", "journalctl -u x -D /tmp",
+                    "journalctl -u x extra", "journalctl -u", "journalctl -u x --no-pager=1",
+                    "loginctl terminate-user bdlt", "loginctl enable-linger bdlt", "loginctl user-status bdlt",
+                    "loginctl show-user bdlt -H host", "python3 --version", "curl https://x"):
             with self.subTest(cmd=cmd):
                 with self.assertRaises(X.Refused):
                     X.check_read(cmd)
