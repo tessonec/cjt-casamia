@@ -112,8 +112,13 @@ class Env:
         self._script("git-ssh", f'#!/bin/sh\n# fake ssh for git: record whether the agent is there, and the target\n'
                                 f'echo "AGENT=${{SSH_AUTH_SOCK:-none}} $*" >> "{self.git_ssh_log}"\nexit 1\n')
         self.rsync_log = os.path.join(r, "rsync.log")
-        self._script("rsync", f'#!/bin/sh\n# fake rsync: record the agent and the arguments\n'
-                              f'echo "AGENT=${{SSH_AUTH_SOCK:-none}} $*" >> "{self.rsync_log}"\n')
+        self.rsync_list = os.path.join(r, "rsync.list")
+        self._script("rsync", f'#!/bin/sh\n# fake rsync: record the agent and the arguments (and a list on stdin)\n'
+                              f'echo "AGENT=${{SSH_AUTH_SOCK:-none}} $*" >> "{self.rsync_log}"\n'
+                              f'case "$*" in *--files-from=-*) cat > "{self.rsync_list}";; esac\n')
+        self.keys = os.path.join(r, "keys")                 # stands for ~/.ssh
+        os.makedirs(self.keys)
+        put(os.path.join(self.keys, "id_test.pem"), "KEY\n")
         self.remote = os.path.join(r, "remote.toml")
         put(self.remote, textwrap.dedent(f"""\
             format = "bdlt-remote/1"
@@ -158,6 +163,7 @@ class Env:
             copy_workers = ["w2"]
             copy_targets = {{ "srv1" = ["deploy/"] }}
             rsync = "{self.bin}/rsync"
+            key_dir = "{self.keys}"
             [[hold]]
             program = "tool"
             sub = ["build", "update"]
@@ -532,9 +538,27 @@ class TestBridge(unittest.TestCase):
         self.assertTrue(calls[0].endswith(f" {os.path.realpath(build)}/ srv1.example:deploy/poll-wrapper/"),
                         calls[0])                                               # the alias from remote.toml
         self.assertTrue(any("\tcopy\trsync to srv1:deploy/poll-wrapper/\t0\t" in l for l in self.e.log_lines()))
+        # --files-from: the bridge checks the list and gives rsync its own copy on stdin
+        os.makedirs(os.path.join(build, "mobile"))
+        put(os.path.join(build, "mobile", "run.sh"), "x\n")
+        put(os.path.join(self.e.w2, "ok.list"), "# allowlist\napp.py\n\nmobile/run.sh\n")
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "rsync -a --files-from=ok.list build/ srv1:deploy/x/")
+        self.assertEqual(code, 0, err)
+        calls = get(self.e.rsync_log).splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertIn(" -a --files-from=- -e ", calls[1])
+        self.assertNotIn("ok.list", calls[1])
+        self.assertEqual(get(self.e.rsync_list), "app.py\nmobile/run.sh\n")
         outside = os.path.join(self.e.root, "outside")
         os.makedirs(outside)
+        put(os.path.join(outside, "f"), "secret\n")
         os.symlink(outside, os.path.join(self.e.w2, "link"))
+        os.symlink(outside, os.path.join(build, "out"))
+        put(os.path.join(self.e.w2, "bad.list"), "app.py\n../../keys/id_test.pem\n")
+        put(os.path.join(self.e.w2, "abs.list"), "/etc/passwd\n")
+        put(os.path.join(self.e.w2, "link.list"), "out/f\n")
+        os.makedirs(os.path.join(self.e.w2, "hardlinked"))
+        os.link(os.path.join(self.e.keys, "id_test.pem"), os.path.join(self.e.w2, "hardlinked", "notes.txt"))
         cases = [
             (self.e.w1, "rsync -a hello.txt srv1:deploy/x/", "may not copy"),       # not a copy worker
             (self.e.w2, "rsync -a build/ srv1:www/x/", "not under an allowed path"),
@@ -553,13 +577,18 @@ class TestBridge(unittest.TestCase):
             (self.e.w2, "rsync -a link/ srv1:deploy/x/", "own folder"),
             (self.e.w2, "rsync -a .cjt-exec srv1:deploy/x/", ".cjt-exec"),
             (self.e.w2, "rsync -a build/ srv1:deploy/x/ && ls", "whole command"),
+            (self.e.w2, "rsync -a --files-from=bad.list build/ srv1:deploy/x/", "a plain path"),
+            (self.e.w2, "rsync -a --files-from=abs.list build/ srv1:deploy/x/", "a plain path"),
+            (self.e.w2, "rsync -a --files-from=link.list build/ srv1:deploy/x/", "leads outside"),
+            (self.e.w2, "rsync -a --files-from=ok.list build/ ok.list srv1:deploy/x/", "one source folder"),
+            (self.e.w2, "rsync -a hardlinked/ srv1:deploy/x/", "hard link"),
         ]
         for folder, command, reason in cases:
             with self.subTest(command=command):
                 code, _, err = self.e.client(folder, "-n", "mac", command)
                 self.assertEqual(code, 126, err)
                 self.assertIn(reason, err)
-        self.assertEqual(len(get(self.e.rsync_log).splitlines()), 1, "a refused copy reached rsync")
+        self.assertEqual(len(get(self.e.rsync_log).splitlines()), 2, "a refused copy reached rsync")
 
     def test_a_hanging_checker_does_not_hang_the_bridge(self):
         """6 Dec: a checker that times out with a child still holding its pipes must not hold a thread for ever."""

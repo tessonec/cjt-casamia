@@ -357,7 +357,7 @@ def parse_copy(cmd):
     opts, pos = [], []
     for t in tokens[1:]:
         if t.startswith("--"):
-            if t not in COPY_LONG and not t.startswith("--exclude="):
+            if t not in COPY_LONG and not t.startswith(("--exclude=", "--files-from=")):
                 raise Refused("copy", f"rsync option {t!r} is not allowed (never --delete, -e, --rsync-path ...)")
             opts.append(t)
         elif t.startswith("-"):
@@ -744,6 +744,7 @@ class Bridge:
         self.copy_workers = list(c.get("copy_workers", []))
         self.copy_targets = {h: [p.rstrip("/") + "/" for p in ps] for h, ps in c.get("copy_targets", {}).items()}
         self.rsync = expand(c.get("rsync", "/usr/bin/rsync"))
+        self.key_dir = expand(c.get("key_dir", "~/.ssh"))   # a copy may not hold a hard link to a file here
         self.git = expand(c.get("git", "/usr/bin/git"))
         self.git_ssh = expand(c.get("git_ssh", c.get("ssh", "/usr/bin/ssh")))
         self.protect = [expand(p) for p in c.get("protect", [])] + [
@@ -1280,13 +1281,13 @@ class Bridge:
         self.grant_mode(worker, host)                        # a named grant for that host, written by the coordinator
         return folder, repo, url, host
 
-    def with_keys(self, sp, rid, argv, folder, cwd, timeout, git=False):
+    def with_keys(self, sp, rid, argv, folder, cwd, timeout, git=False, stdin=b""):
         """Run one of the three key-using commands under the sandbox that lets ssh reach the agent."""
         if self.mac_sandbox:
             argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile("run", folder, allow_agent=True)] + argv
         out_path = os.path.join(self.log_dir, "out", rid + ".out")
         err_path = os.path.join(self.log_dir, "out", rid + ".err")
-        code, status = self.execute(argv, cwd, b"", timeout, out_path, err_path, local=False, no_git_env=git)
+        code, status = self.execute(argv, cwd, stdin, timeout, out_path, err_path, local=False, no_git_env=git)
         with open(out_path, "rb") as f:
             out = f.read(LIMITS["out"])
         with open(err_path, "rb") as f:
@@ -1370,6 +1371,35 @@ class Bridge:
         self.answer(sp, rid, status, code, "" if code == 0 else "git fetch failed", out=out, err=err)
         self.log(start, worker, "mac", "fetch", f"git fetch from {host}", str(code), rid, cmd)
 
+    def no_key_links(self, paths):
+        """Refuse a copy that holds a hard link to a file in ~/.ssh: the copy's sandbox lets ssh read ~/.ssh, so rsync
+        could read a key through a second name inside the worker's folder."""
+        keys = set()
+        try:
+            for e in os.scandir(self.key_dir):
+                st = e.stat(follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode):
+                    keys.add((st.st_dev, st.st_ino))
+        except OSError:
+            return
+        if not keys:
+            return
+
+        def check(p):
+            try:
+                st = os.lstat(p)
+            except OSError:
+                return
+            if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and (st.st_dev, st.st_ino) in keys:
+                raise Refused("copy", f"{os.path.basename(p)} is the same file as one in ~/.ssh (a hard link)")
+        for p in paths:
+            if os.path.isdir(p) and not os.path.islink(p):
+                for d, dirs, files in os.walk(p):
+                    for n in files:
+                        check(os.path.join(d, n))
+            else:
+                check(p)
+
     def copy(self, sp, rid, worker, meta, copy, cmd, start):
         """rsync from the worker's own folder to a named path on a remote.toml host, with the owner's keys."""
         sources, target, dest, opts = copy
@@ -1386,15 +1416,48 @@ class Bridge:
         if mode != "run":
             raise Refused("copy", f"copying to {target} needs a run grant there")
         folder, cwd = self.own_path(sp, meta.get("cwd"), "copy")
+        rel = os.path.relpath(cwd, folder)
         srcs = []
         for s in sources:
-            _, real = self.own_path(sp, os.path.join(os.path.relpath(cwd, folder), s), "copy")
+            _, real = self.own_path(sp, os.path.join(rel, s), "copy")
             if not os.path.exists(real):
                 raise Refused("copy", f"no such file or folder: {s}")
             srcs.append(real + ("/" if s.endswith("/") and os.path.isdir(real) else ""))
+        lists = [o for o in opts if o.startswith("--files-from=")]
+        opts = [o for o in opts if not o.startswith("--files-from=")]
+        stdin, walk_roots = b"", [s.rstrip("/") for s in srcs]
+        if lists:
+            # rsync would read whatever the list names, `../../.ssh/<key>` included: the bridge reads the list, checks
+            # every entry, and hands rsync the checked copy on stdin (the worker cannot change it afterwards)
+            if len(lists) > 1 or len(srcs) != 1 or not os.path.isdir(srcs[0].rstrip("/")):
+                raise Refused("copy", "--files-from takes one list and one source folder")
+            root = srcs[0].rstrip("/")
+            _, lst = self.own_path(sp, os.path.join(rel, lists[0].split("=", 1)[1]), "copy")
+            try:
+                with open(lst, "rb") as f:
+                    text = f.read(1_000_001).decode("utf-8")
+            except (OSError, UnicodeDecodeError) as e:
+                raise Refused("copy", f"cannot read the --files-from list ({e})")
+            if len(text) > 1_000_000:
+                raise Refused("copy", "the --files-from list is over 1 MB")
+            entries, walk_roots = [], []
+            for line in text.splitlines():
+                e = line.strip()
+                if not e or e.startswith(("#", ";")):
+                    continue
+                if e.startswith("/") or ".." in e.split("/"):
+                    raise Refused("copy", f"--files-from entry {e!r}: a plain path inside the source folder")
+                real = os.path.realpath(os.path.join(root, e))
+                if not real.startswith(folder + os.sep) or re.search(r"(^|/)\.cjt-exec(/|$)", real[len(folder):]):
+                    raise Refused("copy", f"--files-from entry {e!r} leads outside your folder")
+                entries.append(e)
+                walk_roots.append(os.path.join(root, e))
+            stdin = ("\n".join(entries) + "\n").encode()
+            opts.append("--files-from=-")
+        self.no_key_links(walk_roots)
         argv = [self.rsync, *opts, "-e", f"{self.ssh} -o BatchMode=yes -o ConnectTimeout=15",
                 *srcs, f"{h['ssh']}:{dest}"]
-        code, status, out, err = self.with_keys(sp, rid, argv, folder, cwd, parse_duration("30m"))
+        code, status, out, err = self.with_keys(sp, rid, argv, folder, cwd, parse_duration("30m"), stdin=stdin)
         self.answer(sp, rid, status, code, "" if code == 0 else "rsync failed", out=out, err=err)
         self.log(start, worker, "mac", "copy", f"rsync to {h['name']}:{dest}", str(code), rid, cmd)
 
