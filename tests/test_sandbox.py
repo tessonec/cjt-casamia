@@ -182,6 +182,31 @@ mac_sandbox = true
         code, text = self.run_it("run", ["/usr/bin/printenv", "SSH_AUTH_SOCK"], True)
         self.assertTrue(code != 0 and text.strip() == "", "a Mac command saw SSH_AUTH_SOCK")
 
+    def test_key_profile_of_push_fetch_copy(self):
+        """Push, fetch and copy: ssh may read the keys in ~/.ssh (6 Dec); every other secret stays closed."""
+        pem = os.path.join(self.home, ".ssh", "gitlab.pem")
+        put(pem, MARK)
+
+        def run_key(argv):
+            self.n += 1
+            out, err = os.path.join(self.root, f"{self.n}.out"), os.path.join(self.root, f"{self.n}.err")
+            line = ["/usr/bin/sandbox-exec", "-p", self.b.sb_profile("run", self.me, allow_agent=True)] + argv
+            code, _ = self.b.execute(line, self.me, b"", 20, out, err)
+            with open(out, errors="replace") as f:
+                return code, f.read()
+        for name, path in (("a key in ~/.ssh", self.files["ssh key"]), ("a .pem in ~/.ssh", pem)):
+            with self.subTest(readable=name):
+                code, text = run_key(["/bin/cat", path])
+                self.assertTrue(code == 0 and MARK in text, "ssh could not read its key")
+        for name in ("keychain", "pem file", "key file", ".env", "credentials", "another worker's file", "grants file",
+                     "another worker's request"):
+            with self.subTest(closed=name):
+                code, text = run_key(["/bin/cat", self.files[name]])
+                self.assertTrue(code != 0 and MARK not in text, "read through the key profile")
+        with self.subTest(closed="writing ~/.ssh"):
+            code, _ = run_key(["/bin/cp", "/dev/null", pem])
+            self.assertTrue(code != 0 and same(pem), "~/.ssh was written")
+
     def test_network_in_read_mode(self):
         s = socket.socket()
         self.addCleanup(s.close)

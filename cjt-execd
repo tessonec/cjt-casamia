@@ -857,7 +857,7 @@ class Bridge:
     # ---- the Mac's own sandbox
     def sb_profile(self, mode, folder, allow_agent=False):
         """The sandbox-exec profile for one command of the worker whose folder this is. allow_agent: only for the
-        bridge's own `git push` (ssh then needs ~/.ssh/config, known_hosts and the agent)."""
+        bridge's own push, fetch and copy (ssh then needs ~/.ssh: config, known_hosts, the key files, the agent)."""
         def sub(*paths):              # the kernel compares real paths: name each path and where it leads
             names = dict.fromkeys(n for p in paths for n in (p, os.path.realpath(p)))
             return " ".join('(subpath "' + n.replace("\\", "\\\\").replace('"', '\\"') + '")' for n in names)
@@ -868,10 +868,18 @@ class Bridge:
         if self.roots:                # other workers' folders: everything under the roots but the caller's own
             lines.append(f"(deny file-read-data file-write* (require-all (require-any {sub(*self.roots)}) "
                          f"(require-not (require-any {sub(folder)}))))")
-        lines += [r'(deny file-read-data file-write* (regex #"/\.cjt-exec(/|$)"))',     # requests and answers
-                  f"(deny file-read* file-write* {sub(*([] if allow_agent else [home + '/.ssh']), home + '/Library/Keychains', *self.secret)} "
-                  + " ".join(patterns) + ")",
-                  f"(deny file-write* {sub(*self.protect, home + '/.ssh')})"]
+        lines.append(r'(deny file-read-data file-write* (regex #"/\.cjt-exec(/|$)"))')     # requests and answers
+        if allow_agent:
+            # push, fetch and copy (Claudio, 5 and 6 Dec): ssh may read ~/.ssh, its config and the key files it names
+            # (`no such identity: ~/.ssh/<key>.pem: Operation not permitted` without this, 6 Dec). Key-like files
+            # anywhere else stay closed.
+            lines += [f"(deny file-read* file-write* {sub(home + '/Library/Keychains', *self.secret)})",
+                      f"(deny file-read* file-write* (require-all (require-any {' '.join(patterns)}) "
+                      f"(require-not (require-any {sub(home + '/.ssh')}))))"]
+        else:
+            lines.append(f"(deny file-read* file-write* {sub(home + '/.ssh', home + '/Library/Keychains', *self.secret)} "
+                         + " ".join(patterns) + ")")
+        lines.append(f"(deny file-write* {sub(*self.protect, home + '/.ssh')})")
         if allow_agent:
             return "\n".join(lines)
         # the SSH agent: no connection to its socket, and no listing of where macOS keeps it (commands get no
@@ -1263,6 +1271,20 @@ class Bridge:
         """git fetch with the owner's keys into the worker's own repository. The URL is passed, not the remote's
         name, so the repository's remote.*.uploadpack and fetch refspecs play no part."""
         remote, refspecs, opts = fetch
+        m = PUSH_URL_RE.match(remote)
+        if m:
+            # a first fetch into a new folder: `-C build/x mac 'git fetch git@host:grp/x.git tag v1'`. The bridge makes
+            # the empty repository itself (no template, so no hooks): workers' own sandboxes cannot write .git/hooks.
+            # Only for an allowed host and worker, and only where the folder has no .git of its own.
+            h = m.group("h1") or m.group("h2")
+            allowed = self.git_fetch_hosts.get(h)
+            if allowed is not None and ("*" in allowed or worker in allowed):
+                top, target = self.own_path(sp, meta.get("cwd"), "fetch")
+                if target != top and not os.path.lexists(os.path.join(target, ".git")):
+                    os.makedirs(target, exist_ok=True)
+                    rc, _ = self.git_out(target, "init", "-q", "--template=")
+                    if rc != 0:
+                        raise Refused("fetch", "could not create the repository there")
         folder, repo, url, host = self.checked_remote(sp, worker, meta, remote, "fetch", self.git_fetch_hosts)
         argv = self.git_base(repo) + ["-c", "fetch.recurseSubmodules=no", "-c", "gc.auto=0",
                                       "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",

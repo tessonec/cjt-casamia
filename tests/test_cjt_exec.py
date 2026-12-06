@@ -470,6 +470,19 @@ class TestBridge(unittest.TestCase):
                 self.assertEqual(code, 126, err)
                 self.assertIn(reason, err)
         self.assertEqual(len(self.ssh_calls()), 1, "a refused fetch reached ssh")
+        # a first fetch into a new folder, by URL: the bridge makes an empty repository there, without hooks
+        new = os.path.join(self.e.w2, "build", "proj")
+        code, _, err = self.e.client(self.e.w2, "-n", "-C", "build/proj", "mac",
+                                     "git fetch git@git.example.org:grp/x.git tag v1")
+        self.assertNotEqual(code, 126, err)
+        self.assertTrue(os.path.isdir(os.path.join(new, ".git")))
+        self.assertEqual(os.listdir(os.path.join(new, ".git", "hooks")) if os.path.isdir(
+            os.path.join(new, ".git", "hooks")) else [], [])
+        self.assertEqual(len(self.ssh_calls()), 2, err)
+        code, _, err = self.e.client(self.e.w1, "-n", "-C", "build/p", "mac",
+                                     "git fetch git@git.example.org:grp/x.git tag v1")
+        self.assertEqual(code, 126, err)                                     # not a fetch worker: nothing made
+        self.assertFalse(os.path.exists(os.path.join(self.e.w1, "build")))
 
     def test_copy(self):
         os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
