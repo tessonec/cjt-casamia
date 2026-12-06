@@ -190,10 +190,13 @@ class Env:
     def bridge_once(self):
         subprocess.run([sys.executable, BRIDGE, "--config", self.config, "--once"], check=True)
 
-    def client(self, folder, *args, stdin=None, approve=None):
-        """Run the worker script while the bridge handles what it leaves; return (code, out, err)."""
+    def client(self, folder, *args, stdin=None, approve=None, cwd=None):
+        """Run the worker script while the bridge handles what it leaves; return (code, out, err). With cwd, the
+        script finds its folder itself (no CJT_EXEC_DIR)."""
         env = dict(os.environ, CJT_EXEC_DIR=folder, CJT_EXEC_POLL="0.05")
-        p = subprocess.Popen(["sh", CLIENT, *args], env=env, stdin=subprocess.PIPE if stdin is not None
+        if cwd:
+            env.pop("CJT_EXEC_DIR")
+        p = subprocess.Popen(["sh", CLIENT, *args], env=env, cwd=cwd, stdin=subprocess.PIPE if stdin is not None
                              else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if stdin is not None:
             p.stdin.write(stdin)
@@ -633,6 +636,27 @@ class TestBridge(unittest.TestCase):
                 self.assertEqual(code, 126, err)
                 self.assertIn(reason, err)
         self.assertEqual(len(get(self.e.rsync_log).splitlines()), 2, "a refused copy reached rsync")
+
+    def test_checkouts_under_build_are_not_workers(self):
+        """6 Dec 15:01Z: from inside build/<project> (which has its own CLAUDE.md) the script spooled there, and the
+        bridge never answered. Such a spool must not be taken either: checked-out code sends no requests."""
+        proj = os.path.join(self.e.w1, "build", "proj")
+        os.makedirs(os.path.join(proj, "sub"))
+        put(os.path.join(proj, "CLAUDE.md"), "a checked-out project\n")
+        code, out, err = self.e.client(self.e.w1, "-n", "mac", "pwd", cwd=os.path.join(proj, "sub"))
+        self.assertEqual(code, 0, err)                                       # spooled in w1, the worker
+        self.assertFalse(os.path.exists(os.path.join(proj, ".cjt-exec")))
+        forged = os.path.join(proj, ".cjt-exec", "out")
+        os.makedirs(forged)
+        os.makedirs(os.path.join(proj, ".cjt-exec", "in"))
+        marker = os.path.join(self.e.root, "MARKER")
+        rid = "20261206T150000Z-1-0000beef"
+        put(os.path.join(forged, rid + ".cmd"), f"touch {marker}")
+        put(os.path.join(forged, rid + ".req"), "v=1\nop=run\nhost=mac\ntimeout=\ndetach=0\nout=\ncwd=\nstdin=0\n")
+        self.e.bridge_once()
+        self.assertFalse(os.path.exists(marker), "a request from under build/ ran")
+        self.assertTrue(os.path.exists(os.path.join(forged, rid + ".req")), "a request from under build/ was taken")
+        self.assertTrue(any("under a build/ folder" in l for l in self.e.log_lines()))
 
     def test_a_restart_answers_the_requests_it_cut(self):
         """6 Dec: a restart 4 s after a push was taken left the worker waiting with no answer."""

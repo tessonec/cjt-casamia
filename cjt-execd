@@ -1650,7 +1650,18 @@ class Bridge:
             if os.path.isdir(os.path.join(r, ".cjt-exec")) and not os.path.islink(os.path.join(r, ".cjt-exec")):
                 found.append(r)
             walk(r, 1)
-        self.spools = sorted(set(found))
+        kept = []
+        for f in sorted(set(found)):
+            # code checked out under a worker's build/ (and its build run, which may write there) must never send
+            # requests in that worker's name
+            if "/build/" in f.replace(os.sep, "/") + "/":
+                if f not in self.unsafe_logged:
+                    self.unsafe_logged.add(f)
+                    self.log(now_iso(), None, None, None, "-",
+                             "REFUSED spool: under a build/ folder (checked-out code sends no requests)", "-", f)
+                continue
+            kept.append(f)
+        self.spools = kept
 
     def waiting(self, folder):
         try:

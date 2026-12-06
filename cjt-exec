@@ -30,7 +30,9 @@ folder() {
   if [ -n "${CJT_EXEC_DIR:-}" ]; then printf '%s\n' "$CJT_EXEC_DIR"; return; fi
   d=$(pwd -P)
   while [ "$d" != / ]; do
-    if [ -e "$d/CLAUDE.md" ]; then printf '%s\n' "$d"; return; fi
+    # a project checked out under build/ has its own CLAUDE.md, but it is not a worker: go on up (6 Dec, requests sent
+    # from inside a checkout were never seen by the bridge)
+    case $d in */build/*) ;; *) if [ -e "$d/CLAUDE.md" ]; then printf '%s\n' "$d"; return; fi ;; esac
     d=$(dirname "$d")
   done
   pwd -P
@@ -61,10 +63,16 @@ send() {      # ID KEY=VALUE...: the request file appears last and at once
 
 await() {     # ID MAX_SECONDS -> 0 answered, 2 sent to the owner, 1 no answer
   end=$(( $(date +%s) + $2 ))
+  warn=$(( $(date +%s) + ${CJT_EXEC_WARN:-60} ))
   while :; do
     [ -f "$SPOOL/in/$1.done" ] && return 0
     [ -f "$SPOOL/in/$1.pending" ] && [ "${3:-}" != final ] && return 2
     [ "$(date +%s)" -ge "$end" ] && return 1
+    if [ -n "$warn" ] && [ "$(date +%s)" -ge "$warn" ]; then
+      warn=
+      # still in out/: the bridge has not even taken it (stopped, or this folder is not one it watches)
+      [ -f "$SPOOL/out/$1.req" ] && say "not taken by the bridge yet; the request waits in $SPOOL/out (is this your worker folder?)"
+    fi
     sleep "$POLL"
   done
 }
