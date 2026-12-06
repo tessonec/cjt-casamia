@@ -324,6 +324,23 @@ def parse_git_fetch(cmd):
     return remote, refspecs, opts
 
 
+def parse_checkout(cmd):
+    """None if the command is not a `git checkout`; else the tag or commit, or Refused.
+
+    Only `git checkout [--detach] <tag-or-commit>`, alone: the deploy's checkout of a fetched tag."""
+    try:
+        tokens = lex(cmd)
+    except Refused:
+        return None
+    if tokens[:2] != ["git", "checkout"]:
+        return None
+    whole_command(tokens, cmd, "git checkout")
+    args = [t for t in tokens[2:] if t != "--detach"]
+    if len(args) != 1 or not FETCH_REF_RE.match(args[0]) or args[0].startswith("-"):
+        raise Refused("checkout", "write: git checkout [--detach] <tag>")
+    return args[0]
+
+
 def parse_copy(cmd):
     """None if the command is not an rsync to a server; else (sources, host, dest, options), or Refused.
 
@@ -1085,6 +1102,11 @@ class Bridge:
                             mode = "push"
                             self.git_push(sp, rid, worker, meta, push, cmd, start)
                             return
+                        ref = parse_checkout(cmd) if self.fetch_worker(worker) else None
+                        if ref is not None:
+                            mode = "checkout"
+                            self.git_checkout(sp, rid, worker, meta, ref, cmd, start)
+                            return
                         fetch = parse_git_fetch(cmd)
                         if fetch is not None:
                             mode = "fetch"
@@ -1266,6 +1288,44 @@ class Bridge:
         code, status, out, err = self.with_keys(sp, rid, argv, folder, repo, parse_duration("10m"), git=True)
         self.answer(sp, rid, status, code, "" if code == 0 else "git push failed", out=out, err=err)
         self.log(start, worker, "mac", "push", f"git push to {host}", str(code), rid, cmd)
+
+    def fetch_worker(self, worker):
+        return any("*" in w or worker in w for w in self.git_fetch_hosts.values())
+
+    LOCAL_CONFIG_OK = {"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
+                       "core.ignorecase", "core.precomposeunicode"}
+
+    def git_checkout(self, sp, rid, worker, meta, ref, cmd, start):
+        """For fetch workers: check out a fetched tag in their own repository (Workbench 123342Z: the build run has no
+        git). No keys, under the ordinary run sandbox, hooks and fsmonitor off. Only in a repository whose own config is
+        what `git init` writes (the bridge's fetch makes such ones; workers' sandboxes cannot write .git/config), so
+        no filter or include named by the repository can run."""
+        folder, repo = self.own_path(sp, meta.get("cwd"), "checkout")
+        if repo == folder or not os.path.lexists(os.path.join(repo, ".git")):
+            raise Refused("checkout", "only in a repository the fetch made (-C build/<project>)")
+        rc, gitdir = self.git_out(repo, "rev-parse", "--absolute-git-dir")
+        gd = os.path.realpath(gitdir) if rc == 0 else ""
+        if not gd.startswith(folder + os.sep):
+            raise Refused("checkout", "the repository is not inside your own folder")
+        rc, conf = self.git_out(repo, "config", "--local", "--name-only", "--list")
+        extra = sorted(set(conf.split()) - self.LOCAL_CONFIG_OK) if rc == 0 else ["(unreadable)"]
+        if extra:
+            raise Refused("checkout", f"the repository's own config has more than git init writes: {', '.join(extra[:5])}")
+        argv = self.git_base(repo) + ["checkout", "-q", "--detach", ref, "--"]
+        if self.mac_sandbox:
+            argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile("run", folder)] + argv
+        out_path = os.path.join(self.log_dir, "out", rid + ".out")
+        err_path = os.path.join(self.log_dir, "out", rid + ".err")
+        code, status = self.execute(argv, repo, b"", parse_duration("10m"), out_path, err_path, local=True,
+                                    no_git_env=True)
+        with open(err_path, "rb") as f:
+            err = f.read(LIMITS["err"])
+        out = b""
+        if code == 0:
+            rc, head = self.git_out(repo, "rev-parse", "HEAD")
+            out = f"HEAD={head}\n".encode()
+        self.answer(sp, rid, status, code, "" if code == 0 else "git checkout failed", out=out, err=err)
+        self.log(start, worker, "mac", "checkout", f"git checkout {ref}", str(code), rid, cmd)
 
     def git_fetch(self, sp, rid, worker, meta, fetch, cmd, start):
         """git fetch with the owner's keys into the worker's own repository. The URL is passed, not the remote's

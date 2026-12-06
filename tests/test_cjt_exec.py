@@ -484,6 +484,40 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(code, 126, err)                                     # not a fetch worker: nothing made
         self.assertFalse(os.path.exists(os.path.join(self.e.w1, "build")))
 
+    def test_checkout_for_fetch_workers(self):
+        def made(name):                      # a repository as the bridge's fetch leaves it, with a tag
+            repo = os.path.join(self.e.w2, "build", name)
+            os.makedirs(repo)
+            subprocess.run(["git", "init", "-q", "--template=", repo], check=True)
+            put(os.path.join(repo, "f"), "x\n")
+            g = ["git", "-C", repo, "-c", "user.email=t@example.org", "-c", "user.name=t"]
+            subprocess.run(g + ["add", "f"], check=True)
+            subprocess.run(g + ["commit", "-q", "-m", "x"], check=True)
+            subprocess.run(g + ["tag", "v1"], check=True)
+            return repo
+        ok = made("ok")
+        head = subprocess.run(["git", "-C", ok, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        code, out, err = self.e.client(self.e.w2, "-n", "-C", "build/ok", "mac", "git checkout v1")
+        self.assertEqual((code, out), (0, f"HEAD={head}\n".encode()), err)
+        self.assertTrue(any("\tcheckout\tgit checkout v1\t0\t" in l for l in self.e.log_lines()))
+        bad = made("filtered")
+        marker = os.path.join(self.e.root, "MARKER")
+        subprocess.run(["git", "-C", bad, "config", "filter.x.smudge", f"touch {marker}; cat"], check=True)
+        cases = [
+            (self.e.w2, "build/filtered", "git checkout v1", "own config"),
+            (self.e.w2, ".", "git checkout v1", "only in a repository"),
+            (self.e.w2, "build/ok", "git checkout v1; ls", "whole command"),
+            (self.e.w2, "build/ok", "git checkout -b x v1", "write: git checkout"),
+            (self.e.w2, "build/ok", "git checkout v1 -- f", "write: git checkout"),
+            (self.e.w1, "build/ok", "git checkout v1", "read"),          # not a fetch worker: an ordinary command
+        ]
+        for folder, cwd, command, reason in cases:
+            with self.subTest(command=command, cwd=cwd, worker=os.path.basename(folder)):
+                code, _, err = self.e.client(folder, "-n", "-C", cwd, "mac", command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        self.assertFalse(os.path.exists(marker), "a filter named by the repository ran")
+
     def test_copy(self):
         os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
         self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
