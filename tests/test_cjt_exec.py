@@ -111,6 +111,9 @@ class Env:
         self.git_ssh_log = os.path.join(r, "git-ssh.log")
         self._script("git-ssh", f'#!/bin/sh\n# fake ssh for git: record whether the agent is there, and the target\n'
                                 f'echo "AGENT=${{SSH_AUTH_SOCK:-none}} $*" >> "{self.git_ssh_log}"\nexit 1\n')
+        self.rsync_log = os.path.join(r, "rsync.log")
+        self._script("rsync", f'#!/bin/sh\n# fake rsync: record the agent and the arguments\n'
+                              f'echo "AGENT=${{SSH_AUTH_SOCK:-none}} $*" >> "{self.rsync_log}"\n')
         self.remote = os.path.join(r, "remote.toml")
         put(self.remote, textwrap.dedent(f"""\
             format = "bdlt-remote/1"
@@ -151,6 +154,10 @@ class Env:
             poll_seconds = 0.05
             git_ssh = "{self.bin}/git-ssh"
             git_push_hosts = {{ "git.example.org" = ["*"], "code.example.com" = ["presenter"] }}
+            git_fetch_hosts = {{ "git.example.org" = ["w2"] }}
+            copy_workers = ["w2"]
+            copy_targets = {{ "srv1" = ["deploy/"] }}
+            rsync = "{self.bin}/rsync"
             [[hold]]
             program = "tool"
             sub = ["build", "update"]
@@ -424,6 +431,88 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(self.ssh_calls(), [], "a refused push reached ssh")
         code, out, err = self.e.client(self.e.w2, "-n", "mac", "printenv SSH_AUTH_SOCK; echo end")
         self.assertEqual(out, b"end\n", err)                                # any other Mac command: no agent
+
+    def test_git_fetch(self):
+        os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        repo = self.git_repo(self.e.w2, "repo", "git@git.example.org:grp/x.git")
+        marker = os.path.join(self.e.root, "MARKER")
+        subprocess.run(["git", "-C", repo, "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack"],
+                       check=True)
+        put(os.path.join(repo, ".git", "hooks", "reference-transaction"), f"#!/bin/sh\ntouch {marker}\n")
+        os.chmod(os.path.join(repo, ".git", "hooks", "reference-transaction"), 0o755)
+        code, _, err = self.push(self.e.w2, repo, "git fetch origin tag v1.2")
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 1, err)
+        self.assertTrue(calls[0].startswith("AGENT=/test/agent.sock "), calls[0])
+        self.assertIn("git@git.example.org", calls[0])
+        self.assertIn("git-upload-pack 'grp/x.git'", calls[0])            # not the repository's own uploadpack
+        self.assertFalse(os.path.exists(marker), "the repository's hook or uploadpack ran")
+        self.assertNotEqual(code, 126, err)
+        self.assertTrue(any("\tfetch\tgit fetch from git.example.org\t" in l for l in self.e.log_lines()))
+        cases = [
+            (self.e.w1, self.git_repo(self.e.w1, "r", "git@git.example.org:grp/x.git"), "git fetch origin tag v1",
+             "may not fetch"),                                                   # not listed for fetch
+            (self.e.w2, self.git_repo(self.e.w2, "gh", "git@code.example.com:grp/x.git"), "git fetch origin tag v1",
+             "not allowed"),                                                     # a host not listed for fetch
+            (self.e.w2, repo, "git fetch origin", "name what to fetch"),
+            (self.e.w2, repo, "git fetch origin +main", "not allowed"),
+            (self.e.w2, repo, "git fetch origin 'refs/heads/*:refs/remotes/o/*'", "refspec"),
+            (self.e.w2, repo, "git fetch origin main:refs/heads/main", "destination"),
+            (self.e.w2, repo, "git fetch --upload-pack=x origin tag v1", "--upload-pack"),
+            (self.e.w2, repo, "git fetch -f origin tag v1", "-f"),
+            (self.e.w2, repo, "git fetch origin tag v1; ls", "whole command"),
+            (self.e.w2, repo, "git -c a=b fetch origin tag v1", "options before"),
+        ]
+        for folder, r, command, reason in cases:
+            with self.subTest(command=command, repo=os.path.basename(r)):
+                code, _, err = self.push(folder, r, command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        self.assertEqual(len(self.ssh_calls()), 1, "a refused fetch reached ssh")
+
+    def test_copy(self):
+        os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        build = os.path.join(self.e.w2, "build")
+        os.makedirs(build)
+        put(os.path.join(build, "app.py"), "x\n")
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "rsync -az --stats build/ srv1:deploy/poll-wrapper/")
+        self.assertEqual(code, 0, err)
+        calls = get(self.e.rsync_log).splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith("AGENT=/test/agent.sock -az --stats -e "), calls[0])
+        self.assertTrue(calls[0].endswith(f" {os.path.realpath(build)}/ srv1.example:deploy/poll-wrapper/"),
+                        calls[0])                                               # the alias from remote.toml
+        self.assertTrue(any("\tcopy\trsync to srv1:deploy/poll-wrapper/\t0\t" in l for l in self.e.log_lines()))
+        outside = os.path.join(self.e.root, "outside")
+        os.makedirs(outside)
+        os.symlink(outside, os.path.join(self.e.w2, "link"))
+        cases = [
+            (self.e.w1, "rsync -a hello.txt srv1:deploy/x/", "may not copy"),       # not a copy worker
+            (self.e.w2, "rsync -a build/ srv1:www/x/", "not under an allowed path"),
+            (self.e.w2, "rsync -a build/ srv1:deploy/", "not under an allowed path"),   # the prefix itself
+            (self.e.w2, "rsync -a build/ srv1:deploy/../x", "plain path"),
+            (self.e.w2, "rsync -a build/ srv1:/etc/x", "plain path"),
+            (self.e.w2, "rsync -a build/ srv1:~/deploy/x", "plain path"),
+            (self.e.w2, "rsync -a build/ srv3:deploy/x/", "not under an allowed path"),  # a host with no targets
+            (self.e.w2, "rsync -a build/ srv2:deploy/x/", "enabled = false"),
+            (self.e.w2, "rsync -a --delete build/ srv1:deploy/x/", "--delete"),
+            (self.e.w2, "rsync -a -e ssh build/ srv1:deploy/x/", "-e"),
+            (self.e.w2, "rsync -a --rsync-path='sudo rsync' build/ srv1:deploy/x/", "--rsync-path"),
+            (self.e.w2, "rsync -aL build/ srv1:deploy/x/", "-aL"),
+            (self.e.w2, "rsync -a srv1:deploy/x/ build/", "one target"),
+            (self.e.w2, "rsync -a ../w1/hello.txt srv1:deploy/x/", "own folder"),
+            (self.e.w2, "rsync -a link/ srv1:deploy/x/", "own folder"),
+            (self.e.w2, "rsync -a .cjt-exec srv1:deploy/x/", ".cjt-exec"),
+            (self.e.w2, "rsync -a build/ srv1:deploy/x/ && ls", "whole command"),
+        ]
+        for folder, command, reason in cases:
+            with self.subTest(command=command):
+                code, _, err = self.e.client(folder, "-n", "mac", command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        self.assertEqual(len(get(self.e.rsync_log).splitlines()), 1, "a refused copy reached rsync")
 
     def test_timeout(self):
         t = time.time()

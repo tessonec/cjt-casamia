@@ -265,6 +265,98 @@ def parse_git_push(cmd):
     return remote, refspecs, opts
 
 
+FETCH_OPTS_KEPT = {"-q", "--quiet", "-v", "--verbose", "--dry-run", "--no-tags"}
+FETCH_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+COPY_LETTERS = set("avznchi")
+COPY_LONG = {"--dry-run", "--checksum", "--stats", "--itemize-changes", "--human-readable", "--verbose", "--compress"}
+COPY_DEST_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$")
+
+
+def whole_command(tokens, cmd, what):
+    if any(is_op(t) for t in tokens) or "`" in cmd or "$(" in cmd:
+        raise Refused(what, f"{what} must be the whole command")
+
+
+def parse_git_fetch(cmd):
+    """None if the command is not a `git fetch`; else (remote, refspecs, options), or Refused.
+
+    Only `git fetch [options] remote what...`, alone. `what` is `tag <name>`, a branch name, or `src:dst` with a
+    destination under refs/tags/ or refs/remotes/. No force (`+`), no patterns, no `--upload-pack`."""
+    try:
+        tokens = lex(cmd)
+    except Refused:
+        return None
+    if tokens[:2] != ["git", "fetch"]:
+        if tokens[:1] == ["git"] and "fetch" in tokens and not any(is_op(t) for t in tokens):
+            raise Refused("fetch", "git fetch with options before 'fetch' (write: git fetch [options] remote tag <name>)")
+        return None
+    whole_command(tokens, cmd, "git fetch")
+    opts, pos = [], []
+    for t in tokens[2:]:
+        if t.startswith("-"):
+            if t not in FETCH_OPTS_KEPT:
+                raise Refused("fetch", f"git fetch option {t!r} is not allowed")
+            opts.append(t)
+        else:
+            pos.append(t)
+    if not pos or not REMOTE_RE.match(pos[0]):
+        raise Refused("fetch", "name the remote: git fetch <remote> tag <name>")
+    remote, words, refspecs = pos[0], pos[1:], []
+    while words:
+        w = words.pop(0)
+        if w == "tag":
+            if not words or not FETCH_REF_RE.match(words[0]):
+                raise Refused("fetch", "'tag' needs a tag name")
+            t = words.pop(0)
+            refspecs.append(f"refs/tags/{t}:refs/tags/{t}")
+        elif ":" in w:
+            src, _, dst = w.partition(":")
+            if not (FETCH_REF_RE.match(src) and FETCH_REF_RE.match(dst)
+                    and dst.startswith(("refs/tags/", "refs/remotes/"))):
+                raise Refused("fetch", f"refspec {w!r}: a plain source, and a destination under refs/tags/ or refs/remotes/")
+            refspecs.append(w)
+        elif FETCH_REF_RE.match(w) and not w.startswith("refs/"):
+            refspecs.append(f"refs/heads/{w}:refs/remotes/{remote}/{w}")
+        else:
+            raise Refused("fetch", f"refspec {w!r} is not allowed (no '+', no patterns)")
+    if not refspecs:
+        raise Refused("fetch", "name what to fetch: git fetch <remote> tag <name> (or a branch)")
+    return remote, refspecs, opts
+
+
+def parse_copy(cmd):
+    """None if the command is not an rsync to a server; else (sources, host, dest, options), or Refused.
+
+    Only `rsync [options] <local source>... <host>:<path>`, alone, with options from a short list: never --delete,
+    -e, --rsync-path, -L, --remove-source-files."""
+    try:
+        tokens = lex(cmd)
+    except Refused:
+        return None
+    if tokens[:1] != ["rsync"] or not any(is_remote_path(t) for t in tokens[1:]):
+        return None
+    whole_command(tokens, cmd, "rsync")
+    opts, pos = [], []
+    for t in tokens[1:]:
+        if t.startswith("--"):
+            if t not in COPY_LONG and not t.startswith("--exclude="):
+                raise Refused("copy", f"rsync option {t!r} is not allowed (never --delete, -e, --rsync-path ...)")
+            opts.append(t)
+        elif t.startswith("-"):
+            if not set(t[1:]) <= COPY_LETTERS:
+                raise Refused("copy", f"rsync option {t!r}: only -{''.join(sorted(COPY_LETTERS))}")
+            opts.append(t)
+        else:
+            pos.append(t)
+    if len(pos) < 2 or not is_remote_path(pos[-1]) or any(is_remote_path(p) for p in pos[:-1]):
+        raise Refused("copy", "write: rsync [options] <your files>... <host>:<path> (one target, copies only to it)")
+    host, _, dest = pos[-1].partition(":")
+    parts = dest.rstrip("/").split("/")
+    if not COPY_DEST_RE.match(dest) or ".." in parts or "." in parts:
+        raise Refused("copy", f"target path {dest!r}: a plain path relative to the remote home (no /, ~, ..)")
+    return pos[:-1], host, dest, opts
+
+
 def check_segment(words, depth, holds=NO_HOLDS):
     bare = strip_words(words)
     if bare and os.path.basename(bare[0]) in PREFIXES:
@@ -626,6 +718,13 @@ class Bridge:
         self.agent_sockets = [expand(p) for p in c.get("agent_sockets", [])]   # other key agents' sockets, if any
         # git push with the owner's keys: host -> workers allowed ("*" = any worker with a run grant on that host)
         self.git_push_hosts = {h: list(w) for h, w in c.get("git_push_hosts", {}).items()}
+        # git fetch with the owner's keys: host -> workers allowed (a read or run grant on that host is needed too)
+        self.git_fetch_hosts = {h: list(w) for h, w in c.get("git_fetch_hosts", {}).items()}
+        # rsync to a server: the workers allowed, and per remote.toml host the path prefixes (relative to the
+        # remote home) it may copy into. Never --delete; the remote side is rsync itself, not the host's wrapper.
+        self.copy_workers = list(c.get("copy_workers", []))
+        self.copy_targets = {h: [p.rstrip("/") + "/" for p in ps] for h, ps in c.get("copy_targets", {}).items()}
+        self.rsync = expand(c.get("rsync", "/usr/bin/rsync"))
         self.git = expand(c.get("git", "/usr/bin/git"))
         self.git_ssh = expand(c.get("git_ssh", c.get("ssh", "/usr/bin/ssh")))
         self.protect = [expand(p) for p in c.get("protect", [])] + [
@@ -824,16 +923,47 @@ class Bridge:
         if local:                     # commands on the Mac never learn where the SSH agent is; ssh to servers needs it
             for k in ("SSH_AUTH_SOCK", "SSH_AGENT_PID"):
                 env.pop(k, None)
+        # The command writes into pipes, never into the bridge's files: under sandbox-exec a write into a file
+        # outside the allowed paths fails ("cat: stdout: Operation not permitted", 6 Dec), and read mode allows none.
+        # Threads copy the pipes into the files, so a large output never sits in memory.
         with open(out_path, "wb") as fo, open(err_path, "wb") as fe:
             try:
-                p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=fe,
-                                     start_new_session=True)
+                p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, start_new_session=True)
             except OSError as e:
                 fe.write(f"cjt-exec: cannot start: {e}\n".encode())
                 return EXIT_BRIDGE, "error"
+
+            def pump(src, dst):
+                try:
+                    for chunk in iter(lambda: src.read(65536), b""):
+                        dst.write(chunk)
+                except (OSError, ValueError):
+                    pass
+
+            def feed():
+                try:
+                    if stdin:
+                        p.stdin.write(stdin)
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        p.stdin.close()
+                    except OSError:
+                        pass
+
+            threads = [threading.Thread(target=pump, args=(p.stdout, fo), daemon=True),
+                       threading.Thread(target=pump, args=(p.stderr, fe), daemon=True),
+                       threading.Thread(target=feed, daemon=True)]
+            for t in threads:
+                t.start()
+            timed_out = False
             try:
-                p.communicate(input=stdin or b"", timeout=timeout)
+                p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
+                timed_out = True
+            if timed_out:
                 for sig in (signal.SIGTERM, signal.SIGKILL):
                     try:
                         os.killpg(p.pid, sig)
@@ -844,6 +974,14 @@ class Bridge:
                         break
                     except subprocess.TimeoutExpired:
                         continue
+            for t in threads:
+                t.join(timeout=10)    # a leftover child still holding a pipe must not hang the bridge
+            for f in (p.stdout, p.stderr):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+            if timed_out:
                 return EXIT_TIMEOUT, "timeout"
         rc = p.returncode
         return (128 - rc if rc < 0 else rc), "ok"
@@ -933,11 +1071,21 @@ class Bridge:
                     host = meta.get("host", "")
                     if not HOST_RE.match(host):
                         raise Refused("host", f"not a host name: {host!r}")
-                    if host == "mac":
-                        push = parse_git_push(cmd)       # the one Mac command that may use the owner's keys
+                    if host == "mac":                    # the three Mac commands that may use the owner's keys
+                        push = parse_git_push(cmd)
                         if push is not None:
                             mode = "push"
                             self.git_push(sp, rid, worker, meta, push, cmd, start)
+                            return
+                        fetch = parse_git_fetch(cmd)
+                        if fetch is not None:
+                            mode = "fetch"
+                            self.git_fetch(sp, rid, worker, meta, fetch, cmd, start)
+                            return
+                        copy = parse_copy(cmd)
+                        if copy is not None:
+                            mode = "copy"
+                            self.copy(sp, rid, worker, meta, copy, cmd, start)
                             return
                     mode, check = self.grant_mode(worker, host)
                     check = f"{check}; owner {owner_secs:.1f} s"
@@ -1051,51 +1199,105 @@ class Bridge:
         p = subprocess.run(self.git_base(repo) + list(args), capture_output=True, text=True, env=env, timeout=60)
         return p.returncode, p.stdout.strip()
 
-    def git_push(self, sp, rid, worker, meta, push, cmd, start):
-        remote, refspecs, opts = push
+    def own_path(self, sp, rel, what):
+        """The real path of `rel` (relative to the worker's folder), refused unless it is inside that folder."""
         folder = os.path.realpath(sp.folder)
-        repo = os.path.realpath(os.path.join(folder, os.path.expanduser(meta.get("cwd") or ".")))
+        p = os.path.realpath(os.path.join(folder, os.path.expanduser(rel or ".")))
+        if not (p == folder or p.startswith(folder + os.sep)):
+            raise Refused(what, f"{what} only from your own folder")
+        if re.search(r"(^|/)\.cjt-exec(/|$)", p[len(folder):]):
+            raise Refused(what, "not from .cjt-exec")
+        return folder, p
 
-        def inside(p):
-            return p == folder or p.startswith(folder + os.sep)
-        if not inside(repo):
-            raise Refused("push", "git push only from your own folder")
+    def checked_remote(self, sp, worker, meta, remote, what, hosts):
+        """Repository and remote checks shared by push and fetch: return (folder, repo, url, host)."""
+        folder, repo = self.own_path(sp, meta.get("cwd"), what)
         rc, gitdir = self.git_out(repo, "rev-parse", "--absolute-git-dir")
-        if rc != 0 or not inside(os.path.realpath(gitdir)):
-            raise Refused("push", "the repository is not inside your own folder")
+        gd = os.path.realpath(gitdir) if rc == 0 else ""
+        if not gd or not (gd == folder or gd.startswith(folder + os.sep)):
+            raise Refused(what, "the repository is not inside your own folder")
         alt = os.path.join(gitdir, "objects", "info", "alternates")
         if os.path.exists(alt) and os.path.getsize(alt) > 0:
-            raise Refused("push", "the repository borrows objects from elsewhere (alternates)")
+            raise Refused(what, "the repository borrows objects from elsewhere (alternates)")
         rc, rewrites = self.git_out(repo, "config", "--get-regexp", r"^url\.")
         if rewrites:
-            raise Refused("push", "url.*.insteadOf / pushInsteadOf in the repository's config (they could redirect the push)")
+            raise Refused(what, "url.*.insteadOf / pushInsteadOf in the repository's config (they could redirect it)")
         rc, url = self.git_out(repo, "ls-remote", "--get-url", remote)
         m = PUSH_URL_RE.match(url or "")
         host = (m.group("h1") or m.group("h2")) if m else ""
-        allowed = self.git_push_hosts.get(host)
+        allowed = hosts.get(host)
         if not m or allowed is None:
-            raise Refused("push", f"pushing there is not allowed (only ssh to: {', '.join(sorted(self.git_push_hosts)) or 'none'})")
+            raise Refused(what, f"not allowed there (only ssh to: {', '.join(sorted(hosts)) or 'none'})")
         if "*" not in allowed and worker not in allowed:
-            raise Refused("push", f"{worker} may not push to {host}")
+            raise Refused(what, f"{worker} may not {what} {'to' if what == 'push' else 'from'} {host}")
         self.grant_mode(worker, host)                        # a named grant for that host, written by the coordinator
+        return folder, repo, url, host
+
+    def with_keys(self, sp, rid, argv, folder, cwd, timeout, git=False):
+        """Run one of the three key-using commands under the sandbox that lets ssh reach the agent."""
+        if self.mac_sandbox:
+            argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile("run", folder, allow_agent=True)] + argv
+        out_path = os.path.join(self.log_dir, "out", rid + ".out")
+        err_path = os.path.join(self.log_dir, "out", rid + ".err")
+        code, status = self.execute(argv, cwd, b"", timeout, out_path, err_path, local=False, no_git_env=git)
+        with open(out_path, "rb") as f:
+            out = f.read(LIMITS["out"])
+        with open(err_path, "rb") as f:
+            err = f.read(LIMITS["err"])
+        return code, status, out, err
+
+    def git_push(self, sp, rid, worker, meta, push, cmd, start):
+        remote, refspecs, opts = push
+        folder, repo, url, host = self.checked_remote(sp, worker, meta, remote, "push", self.git_push_hosts)
         if not refspecs:
             rc, branch = self.git_out(repo, "symbolic-ref", "--short", "-q", "HEAD")
             if rc != 0 or not REFSPEC_RE.match(branch):
                 raise Refused("push", "name what to push (HEAD is not on a branch)")
             refspecs = [branch]
         argv = self.git_base(repo) + ["push", *opts, url, *refspecs]
-        if self.mac_sandbox:
-            argv = ["/usr/bin/sandbox-exec", "-p", self.sb_profile("run", folder, allow_agent=True)] + argv
-        out_path = os.path.join(self.log_dir, "out", rid + ".out")
-        err_path = os.path.join(self.log_dir, "out", rid + ".err")
-        code, status = self.execute(argv, repo, b"", parse_duration("10m"), out_path, err_path, local=False,
-                                    no_git_env=True)
-        with open(out_path, "rb") as f:
-            out = f.read(LIMITS["out"])
-        with open(err_path, "rb") as f:
-            err = f.read(LIMITS["err"])
+        code, status, out, err = self.with_keys(sp, rid, argv, folder, repo, parse_duration("10m"), git=True)
         self.answer(sp, rid, status, code, "" if code == 0 else "git push failed", out=out, err=err)
         self.log(start, worker, "mac", "push", f"git push to {host}", str(code), rid, cmd)
+
+    def git_fetch(self, sp, rid, worker, meta, fetch, cmd, start):
+        """git fetch with the owner's keys into the worker's own repository. The URL is passed, not the remote's
+        name, so the repository's remote.*.uploadpack and fetch refspecs play no part."""
+        remote, refspecs, opts = fetch
+        folder, repo, url, host = self.checked_remote(sp, worker, meta, remote, "fetch", self.git_fetch_hosts)
+        argv = self.git_base(repo) + ["-c", "fetch.recurseSubmodules=no", "-c", "gc.auto=0",
+                                      "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
+                                      "fetch", "--no-recurse-submodules", *opts, url, *refspecs]
+        code, status, out, err = self.with_keys(sp, rid, argv, folder, repo, parse_duration("10m"), git=True)
+        self.answer(sp, rid, status, code, "" if code == 0 else "git fetch failed", out=out, err=err)
+        self.log(start, worker, "mac", "fetch", f"git fetch from {host}", str(code), rid, cmd)
+
+    def copy(self, sp, rid, worker, meta, copy, cmd, start):
+        """rsync from the worker's own folder to a named path on a remote.toml host, with the owner's keys."""
+        sources, target, dest, opts = copy
+        if worker not in self.copy_workers:
+            raise Refused("copy", f"{worker} may not copy to servers (only: {', '.join(self.copy_workers) or 'nobody'})")
+        h = self.host_info(target, "read")                  # a remote.toml host, enabled; its ssh alias
+        if h["local"]:
+            raise Refused("copy", "the target must be a server")
+        prefixes = self.copy_targets.get(h["name"], [])
+        if not any((dest.rstrip("/") + "/").startswith(p) and dest.rstrip("/") + "/" != p for p in prefixes):
+            raise Refused("copy", f"{h['name']}:{dest} is not under an allowed path "
+                                  f"({', '.join(prefixes) or 'none for this host'})")
+        mode, _ = self.grant_mode(worker, target)
+        if mode != "run":
+            raise Refused("copy", f"copying to {target} needs a run grant there")
+        folder, cwd = self.own_path(sp, meta.get("cwd"), "copy")
+        srcs = []
+        for s in sources:
+            _, real = self.own_path(sp, os.path.join(os.path.relpath(cwd, folder), s), "copy")
+            if not os.path.exists(real):
+                raise Refused("copy", f"no such file or folder: {s}")
+            srcs.append(real + ("/" if s.endswith("/") and os.path.isdir(real) else ""))
+        argv = [self.rsync, *opts, "-e", f"{self.ssh} -o BatchMode=yes -o ConnectTimeout=15",
+                *srcs, f"{h['ssh']}:{dest}"]
+        code, status, out, err = self.with_keys(sp, rid, argv, folder, cwd, parse_duration("30m"))
+        self.answer(sp, rid, status, code, "" if code == 0 else "rsync failed", out=out, err=err)
+        self.log(start, worker, "mac", "copy", f"rsync to {h['name']}:{dest}", str(code), rid, cmd)
 
     # ---- refused commands go to a person
     def to_owner(self, sp, rid, worker, host, mode, check, meta, cmd, data, start, why):
@@ -1315,7 +1517,10 @@ def main():
         print(json.dumps({"config": b.cfg_path, "roots": b.roots, "mac_sandbox": b.mac_sandbox,
                           "remote_toml": b.remote_toml, "remote_error": err, "hosts": hosts,
                           "hold": {p: sorted(s) if s else "all" for p, s in b.holds.programs.items()},
-                          "hold_stop": b.holds.stop}, indent=1))
+                          "hold_stop": b.holds.stop, "git_push_hosts": b.git_push_hosts,
+                          "git_fetch_hosts": b.git_fetch_hosts, "copy_workers": b.copy_workers,
+                          "copy_targets": b.copy_targets,
+                          "copy_targets_not_in_remote_toml": sorted(set(b.copy_targets) - set(hosts))}, indent=1))
         sys.exit(1 if err else 0)
     else:
         b.serve(once=a.once)
