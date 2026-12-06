@@ -81,6 +81,9 @@ DELETE = {"rm", "rmdir", "unlink", "shred", "truncate", "srm", "wipe"}
 PRIVILEGE = {"sudo", "su", "doas", "pkexec", "runuser"}
 SEND = {"mail", "mailx", "sendmail", "msmtp", "mutt", "osascript", "nc", "ncat", "netcat", "socat", "telnet"}
 BACKGROUND = {"nohup", "setsid", "disown"}
+SHELL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "{", "}", "!", "esac"}
+VALUE_WORDS = {"for", "select", "case"}
+SUBST = ("$(", "<(", ">(")
 SYSTEMD_CHANGE = {"start", "stop", "restart", "reload", "enable", "disable", "mask", "unmask", "kill",
                   "try-restart", "reload-or-restart", "edit", "set-property", "daemon-reload"}
 KEYS_RE = re.compile(r"(^|[/~=:])\.ssh(/|$)|Library/Keychains")
@@ -108,9 +111,10 @@ def segments(tokens):
     for t in tokens:
         if skip:
             skip = False
-            continue
+            if not is_op(t):
+                continue              # an operator after `>` is not a file name
         if is_op(t):
-            if "<" in t or ">" in t:
+            if ("<" in t or ">" in t) and "(" not in t and ")" not in t:   # `<(cmd)` starts a command
                 skip = True           # the next token is a file name, not a command
                 continue
             if t in ("&", ";&", "&;"):
@@ -125,10 +129,20 @@ def segments(tokens):
     return segs
 
 
-def strip_prefixes(words):
+def strip_words(words):
+    """Drop leading assignments and shell keywords (`then sudo x` runs sudo)."""
     words = list(words)
-    while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
+    while words and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]) or words[0] in SHELL_WORDS):
         words.pop(0)
+    if words and words[0] in ("function", "coproc"):
+        raise Refused("hidden", f"'{words[0]}' (write the commands themselves)")
+    if words and words[0] in VALUE_WORDS:
+        return []                             # `for x in a b`, `case $x in`: values, not a command
+    return words
+
+
+def strip_prefixes(words):
+    words = strip_words(words)
     while words:
         name = os.path.basename(words[0])
         if name in BACKGROUND:
@@ -252,9 +266,18 @@ def parse_git_push(cmd):
 
 
 def check_segment(words, depth, holds=NO_HOLDS):
-    words = strip_prefixes(words)
+    bare = strip_words(words)
+    if bare and os.path.basename(bare[0]) in PREFIXES:
+        # `timeout -s KILL 10 sudo x`, `env -u VAR sudo x`: an option's value can be a word, so the command may
+        # start at any later word. Check each (cautious: a later word that names a held program is held too).
+        for i in range(1, len(bare)):
+            if not bare[i].startswith("-"):
+                check_segment(bare[i:], depth, holds)
+    words = strip_prefixes(bare)
     if not words:
         return
+    if "$" in words[0] or (words[0] not in ("[", "[[") and any(c in words[0] for c in "*?[")):
+        raise Refused("hidden", f"a command name from a variable, substitution or pattern ('{words[0]}')")
     name, args = os.path.basename(words[0]), words[1:]
     holds.check_segment(name, args)
     if name in DELETE:
@@ -340,6 +363,27 @@ def check_keys(tokens):
             raise Refused("keys", "a path under ~/.ssh or Library/Keychains")
 
 
+def substitutions(t):
+    """The commands inside `$(...)`, `<(...)` and `>(...)` in one word. Arithmetic `$((` is not one, but what it
+    contains is scanned too. Unbalanced parentheses: the rest of the word."""
+    out, i = [], 0
+    while True:
+        hits = [k for k in (t.find(s, i) for s in SUBST) if k >= 0]
+        if not hits:
+            return out
+        j = min(hits)
+        if t.startswith("$((", j):
+            i = j + 3
+            continue
+        start = k = j + 2
+        d = 1
+        while k < len(t) and d:
+            d += {"(": 1, ")": -1}.get(t[k], 0)
+            k += 1
+        out.append(t[start:k - 1] if d == 0 else t[start:])
+        i = start
+
+
 def check_run(cmd, depth=0, holds=NO_HOLDS):
     """Raise Refused if a run-mode command falls under a refusal rule or a hold."""
     if depth > 4:
@@ -348,6 +392,10 @@ def check_run(cmd, depth=0, holds=NO_HOLDS):
         raise Refused("hidden", "backticks (write $(...) instead)")
     tokens = lex(cmd)
     check_keys(tokens)
+    for t in tokens:
+        if not is_op(t):                      # only a quoted word keeps `$(` whole: "$(sudo x)" runs too
+            for inner in substitutions(t):
+                check_run(inner, depth + 1, holds)
     segs = segments(tokens)
     holds.check_stops(segs)
     for seg in segs:
@@ -355,7 +403,10 @@ def check_run(cmd, depth=0, holds=NO_HOLDS):
 
 
 READ_SIMPLE = {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "df", "du", "ps", "uptime", "free",
-               "stat", "file", "pwd", "whoami", "id", "hostname", "uname", "nproc", "date", "echo", "lscpu"}
+               "stat", "file", "pwd", "whoami", "id", "hostname", "uname", "nproc", "date", "echo", "lscpu",
+               "pgrep", "readlink", "realpath"}
+SYSTEMCTL_READ = {"status", "show", "cat", "is-active", "is-enabled", "list-units", "list-timers"}
+SYSTEMCTL_BAD = ("-H", "--host", "-M", "--machine")
 FIND_BAD = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 GIT_READ = {"status", "log", "diff", "show"}
 
@@ -381,6 +432,10 @@ def check_read(cmd):
             raise Refused("read", "git in read mode: status, log, diff or show, with no option before them")
         if any(a.startswith(("--output", "--ext-diff", "--textconv", "-c")) for a in args[1:]):
             raise Refused("read", "git option not allowed in read mode")
+    elif name == "systemctl":
+        verbs = [a for a in args if not a.startswith("-")]
+        if not verbs or verbs[0] not in SYSTEMCTL_READ or any(a.startswith(SYSTEMCTL_BAD) for a in args):
+            raise Refused("read", f"systemctl in read mode: {', '.join(sorted(SYSTEMCTL_READ))}; no -H or -M")
     elif name == "tmux":
         if args not in (["ls"], ["list-sessions"]):
             raise Refused("read", "tmux in read mode: only 'tmux ls'")

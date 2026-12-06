@@ -217,12 +217,24 @@ class TestChecks(unittest.TestCase):
         "setsid x": "background", "bash -c 'rm -rf /'": "delete", "sh -lc \"git push\"": "push",
         "xargs rm < list": "delete", "echo `id`": "hidden", "eval \"$X\"": "hidden",
         "launchctl unload x": "mac", "defaults write a b c": "mac", "echo 'unclosed": "unreadable",
+        # hidden behind shell words, variables, quotes, substitutions and option values (6 Dec)
+        "if true; then sudo ls; fi": "privilege", "for p in a; do sudo kill $p; done": "privilege",
+        "while true; do rm x; done": "delete", "{ sudo ls; }": "privilege", "! sudo ls": "privilege",
+        "if sudo ls; then echo; fi": "privilege", "f() { sudo ls; }; f": "privilege",
+        "function f { ls; }": "hidden", "coproc sudo ls": "hidden",
+        "S=sudo; $S ls": "hidden", "\"$S\" ls": "hidden", "$(echo sudo) ls": "hidden", "/usr/bin/sud? ls": "hidden",
+        "echo \"$(sudo ls)\"": "privilege", "x=\"$(rm f)\"": "delete", "cat <(sudo ls)": "privilege",
+        "diff <(ls) <(rm x)": "delete", "timeout -s KILL 10 sudo ls": "privilege", "env -u X sudo ls": "privilege",
+        "xargs -I {} sudo ls {}": "privilege", "stdbuf -o L rm x": "delete",
     }
     ALLOWED = [
         "ls -la", "grep -r rm .", "echo a && echo b | wc -l", "python3 analyse.py --out res.json",
         "tar -x -C code < /dev/stdin", "git log --oneline -5", "git status", "rsync -a a/ b/",
         "curl -s https://example.org/x.json", "systemctl --user status x", "pkill -u me sleep",
         "nice -n 19 python3 x.py > out.log 2>&1", "echo $(date)", "tmux new -d -s x 'sleep 1'",
+        "if [ -f x ]; then cat x; else echo none; fi", "for p in $(pgrep -d ' ' node); do ps -p $p; done",
+        "ps -o pid,args -p \"$(pgrep -d, geth)\"", "case $x in a) echo a;; esac", "[[ -n $x ]] && echo y",
+        "diff <(ls a) <(ls b)", "timeout 600 python3 x.py", "cat x 2>/dev/null || grep ' y$' z",
     ]
 
     def test_refused(self):
@@ -240,9 +252,14 @@ class TestChecks(unittest.TestCase):
     def test_read_mode(self):
         self.assertEqual(X.check_read("ls -la 'a b'"), ["ls", "-la", "a b"])
         self.assertEqual(X.check_read("grep -E 'a|b' f"), ["grep", "-E", "a|b", "f"])
+        for cmd in ("pgrep -d, -x geth", "readlink -f /proc/1/cwd", "realpath x", "systemctl status x",
+                    "systemctl --user show -p ExecStart x", "systemctl cat x.service", "grep ' refs/heads/main$' f"):
+            with self.subTest(read_ok=cmd):
+                X.check_read(cmd)
         for cmd in ("ls | head", "ls > f", "rm x", "git -c x=y log", "git log --output=f", "git push",
                     "find . -delete", "find . -exec ls ;", "nvidia-smi -r", "tmux kill-server",
-                    "/bin/ls", "cat ~/.ssh/id_rsa", "python3 x.py"):
+                    "/bin/ls", "cat ~/.ssh/id_rsa", "python3 x.py", "systemctl restart x", "systemctl -H h status x",
+                    "systemctl", "pkill x", "ps -p $(pgrep x)", "for p in 1; do ls; done"):
             with self.subTest(cmd=cmd):
                 with self.assertRaises(X.Refused):
                     X.check_read(cmd)
@@ -252,6 +269,7 @@ class TestChecks(unittest.TestCase):
                      {"stop": ["tool", "node"]}])
         held = ["tool build x", "tool --chain a update", "nice -n 19 tool build", "./loop.sh", "bin/loop.sh -v",
                 "bash -c 'tool update'", "echo a && tool build", "pkill -u me tool-x", "kill $(pgrep node)",
+                "if true; then tool build; fi", "echo \"$(tool update)\"", "timeout -s INT 5 tool build",
                 "tmux kill-session -t tool-1", "screen -S node-a -X quit", "find . -exec tool build {} +"]
         free = ["tool info 1", "tool explain x", "loop.shx", "tmux kill-session -t other", "pkill -u me sleep",
                 "tmux ls", "grep tool log.txt", "tail -f node.log"]
