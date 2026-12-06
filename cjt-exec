@@ -16,7 +16,7 @@
 #   cjt-exec hosts      the hosts this worker may reach, and how (read / run)
 #
 # HOST is a short name (mac, or a server name from the SSH configuration). The folder is $CJT_EXEC_DIR, else the nearest
-# folder upwards with a CLAUDE.md, else the current folder.
+# folder upwards with a CLAUDE.md (your worker folder); with neither, cjt-exec refuses (cd to your folder first).
 #
 # Exit: the command's own exit code; 124 timeout, 125 bridge error or no answer, 126 refused,
 #       76 refused but sent to the owner (see: cjt-exec wait ID).
@@ -35,11 +35,15 @@ folder() {
     case $d in */build/*) ;; *) if [ -e "$d/CLAUDE.md" ]; then printf '%s\n' "$d"; return; fi ;; esac
     d=$(dirname "$d")
   done
-  pwd -P
+  # 6 Dec: a shell left in a folder with no CLAUDE.md above it (the Milestones messages folder) spooled there, where no
+  # bridge looks, and every request hung until its timeout. No worker folder found: refuse at once.
+  return 1
 }
 
-SPOOL=$(folder)/.cjt-exec
+F=$(folder) || die "no worker folder: neither $(pwd -P) nor a folder above it has a CLAUDE.md (no bridge would see the request). cd to your worker folder first"
+SPOOL=$F/.cjt-exec
 POLL=${CJT_EXEC_POLL:-0.5}
+[ -d "$SPOOL/out" ] || say "first request from $F: new spool $SPOOL (if this is not your worker folder, stop and cd there)"
 mkdir -p "$SPOOL/out" "$SPOOL/in"
 [ -e "$SPOOL/.gitignore" ] || printf '*\n' > "$SPOOL/.gitignore"
 

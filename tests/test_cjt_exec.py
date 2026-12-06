@@ -658,6 +658,34 @@ class TestBridge(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(forged, rid + ".req")), "a request from under build/ was taken")
         self.assertTrue(any("under a build/ folder" in l for l in self.e.log_lines()))
 
+    def test_no_worker_folder_refuses_at_once(self):
+        """6 Dec 15:59Z: from a folder with no CLAUDE.md above it (the Milestones messages folder) the script spooled
+        in the current folder, where no bridge looks, and hung until its timeout. It must refuse at once instead."""
+        stray = os.path.join(self.e.root, "stray", "messages")
+        os.makedirs(stray)
+        up, found = stray, False
+        while up != os.path.dirname(up):
+            found = found or os.path.exists(os.path.join(up, "CLAUDE.md"))
+            up = os.path.dirname(up)
+        if found:
+            self.skipTest("a CLAUDE.md above the test folder")
+        code, _, err = self.e.client(self.e.w1, "-n", "mac", "pwd", cwd=stray)
+        self.assertEqual(code, 125, err)
+        self.assertIn("no worker folder", err)
+        self.assertFalse(os.path.exists(os.path.join(stray, ".cjt-exec")))
+
+    def test_a_new_spool_is_announced(self):
+        """The first request from a folder says where its spool is, so a wrong folder shows at once."""
+        sub = os.path.join(self.e.w1, "deep", "er")
+        os.makedirs(sub)
+        shutil.rmtree(os.path.join(self.e.w1, ".cjt-exec"), ignore_errors=True)
+        code, _, err = self.e.client(self.e.w1, "-n", "mac", "pwd", cwd=sub)
+        self.assertEqual(code, 0, err)
+        self.assertIn("new spool", err)
+        code, _, err = self.e.client(self.e.w1, "-n", "mac", "pwd", cwd=sub)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("new spool", err)
+
     def test_a_restart_answers_the_requests_it_cut(self):
         """6 Dec: a restart 4 s after a push was taken left the worker waiting with no answer."""
         code, _, err = self.e.client(self.e.w1, "-n", "mac", "ls")           # an answered request
