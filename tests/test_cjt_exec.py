@@ -561,6 +561,17 @@ class TestBridge(unittest.TestCase):
                 self.assertIn(reason, err)
         self.assertEqual(len(get(self.e.rsync_log).splitlines()), 1, "a refused copy reached rsync")
 
+    def test_a_hanging_checker_does_not_hang_the_bridge(self):
+        """6 Dec: a checker that times out with a child still holding its pipes must not hold a thread for ever."""
+        hang = self.e._script("hang", "#!/bin/sh\nsleep 120 &\nsleep 120\n")
+        b = X.Bridge(self.e.config)
+        b.checker, b.checker_timeout = hang, 1
+        t0 = time.monotonic()
+        rc, out, err = b.run_checker("owner", self.e.w1)
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("no answer", err)
+
     def test_timeout(self):
         t = time.time()
         code, _, err = self.e.client(self.e.w2, "-n", "-t", "1s", "mac", "sleep 30")
