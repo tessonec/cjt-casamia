@@ -1442,9 +1442,22 @@ class Bridge:
         m = PUSH_URL_RE.match(url)
         host = m.group("h1") or m.group("h2")
         self.grant_mode(worker, host)
+        pushed = {}                                   # branch -> the commit that goes out
+        for r in refspecs:
+            b = r.partition(":")[0]
+            rc, sha = self.git_out(repo, "rev-parse", "--verify", "-q", f"refs/heads/{b}^{{commit}}", exact=True)
+            if rc == 0 and re.fullmatch(r"[0-9a-f]{40,64}", sha):
+                pushed[b] = sha
         argv = self.git_base(repo, exact=True) + ["push", *opts, url, *refspecs]
         # the sandbox's own folder is the named repository: git reads and updates its .git, nothing of the worker's
         code, status, out, err = self.with_keys(sp, rid, argv, repo, repo, parse_duration("10m"), git=True)
+        # The push went to the URL, so git left <remote>/<branch> behind (Core, 7 Dec: its scan of origin/main..main
+        # counted pushed commits again). After a real push that worked, move them to what went out.
+        if code == 0 and not {"-n", "--dry-run"} & set(opts) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", remote):
+            if self.git_out(repo, "config", "--get", f"remote.{remote}.url", exact=True)[0] == 0:
+                for b, sha in pushed.items():
+                    self.git_out(repo, "update-ref", "-m", "cjt-exec push", f"refs/remotes/{remote}/{b}", sha,
+                                 exact=True)
         self.answer(sp, rid, status, code, "" if code == 0 else "git push failed", out=out, err=err)
         self.log(start, worker, "mac", "push", f"git push to {host} (named: {repo})", str(code), rid, cmd)
 

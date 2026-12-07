@@ -115,7 +115,11 @@ class Env:
         self.guard = self._script("guard.sh", FAKE_GUARD)
         self.git_ssh_log = os.path.join(r, "git-ssh.log")
         self._script("git-ssh", f'#!/bin/sh\n# fake ssh for git: record whether the agent is there, and the target\n'
-                                f'echo "AGENT=${{SSH_AUTH_SOCK:-none}} $*" >> "{self.git_ssh_log}"\nexit 1\n')
+                                f'echo "AGENT=${{SSH_AUTH_SOCK:-none}} $*" >> "{self.git_ssh_log}"\n'
+                                f'# with FAKE_GIT_REMOTE_ROOT, serve the push from bare repositories there\n'
+                                f'[ -n "${{FAKE_GIT_REMOTE_ROOT:-}}" ] || exit 1\n'
+                                f'for a; do last=$a; done\n'
+                                f'cd "$FAKE_GIT_REMOTE_ROOT" && eval "exec $(printf %s "$last" | sed "s/^git-/git /")"\n')
         self.rsync_log = os.path.join(r, "rsync.log")
         self.rsync_list = os.path.join(r, "rsync.list")
         self._script("rsync", f'#!/bin/sh\n# fake rsync: record the agent and the arguments (and a list on stdin)\n'
@@ -509,6 +513,27 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(code, 126, err)
         self.assertIn("insteadOf", err)
         self.assertEqual(len(self.ssh_calls()), 1)
+        # a push that works moves origin/main to what went out; a dry run does not (Core, 7 Dec)
+        subprocess.run(git + ["config", "--unset", "url.git@other.example.net:.pushInsteadOf"], check=True)
+        served = os.path.join(self.e.root, "served")
+        subprocess.run(["git", "init", "-q", "--bare", os.path.join(served, "grp", "shared.git")], check=True)
+        os.environ["FAKE_GIT_REMOTE_ROOT"] = served
+        self.addCleanup(os.environ.pop, "FAKE_GIT_REMOTE_ROOT", None)
+        put(os.path.join(sh, "g"), "y\n")
+        subprocess.run(git + ["add", "g"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "y"], check=True)
+        head = subprocess.run(git + ["rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+        tracking = lambda: subprocess.run(git + ["rev-parse", "-q", "--verify", "refs/remotes/origin/main"],
+                                          capture_output=True, text=True).stdout.strip()
+        code, _, err = self.e.client(self.e.core, "-n", "-C", "../..", "mac", "git push --dry-run origin main")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(tracking(), "")                                     # a dry run moves nothing
+        code, _, err = self.e.client(self.e.core, "-n", "-C", "../..", "mac", "git push origin main")
+        self.assertEqual(code, 0, err)
+        served_head = subprocess.run(["git", "-C", os.path.join(served, "grp", "shared.git"), "rev-parse", "main"],
+                                     capture_output=True, text=True).stdout.strip()
+        self.assertEqual(served_head, head)                                  # it went out
+        self.assertEqual(tracking(), head)                                   # and origin/main follows
 
     def test_own_host_with_a_path(self):
         """7 Dec: the bridge's own hosts (the owner's NAS) sit in its config, beside remote.toml; `path` comes first."""
