@@ -839,7 +839,7 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(len([l for l in self.e.log_lines() if "APPROVED" in l]), 1)
 
     def test_held_host_holds_every_command(self):
-        """The wrapper's split (Claudio, 6 Dec): on the user with sudo, even a read waits for the owner."""
+        """The wrapper's split (the owner, 6 Dec): on the user with sudo, even a read waits for the owner."""
         code, _, err = self.e.client(self.e.w2, "-n", "srv4", "ls")
         self.assertEqual(code, 76, err)
         self.assertIn("held host", err)

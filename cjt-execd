@@ -1344,7 +1344,7 @@ class Bridge:
         missing = [n for n in ("HEAD", "config", "objects") if not os.path.lexists(os.path.join(gd, n))]
         if missing:
             raise Refused(what, f"{rel}/.git is half-made (no {', '.join(missing)}): use a fresh folder name, or ask "
-                                f"Claudio to remove it")
+                                f"{self.owner_name} to remove it")
         rc, top = self.git_out(repo, "rev-parse", "--show-toplevel", exact=True)
         rc2, gdir = self.git_out(repo, "rev-parse", "--absolute-git-dir", exact=True)
         if rc or rc2 or os.path.realpath(top) != repo or os.path.realpath(gdir) != os.path.realpath(gd):
