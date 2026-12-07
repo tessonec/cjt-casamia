@@ -534,6 +534,27 @@ class TestBridge(unittest.TestCase):
                                      capture_output=True, text=True).stdout.strip()
         self.assertEqual(served_head, head)                                  # it went out
         self.assertEqual(tracking(), head)                                   # and origin/main follows
+        # one exact commit: <full hash>:main or :refs/heads/main; never another branch, a short hash or an unknown one
+        put(os.path.join(sh, "h"), "z\n")
+        subprocess.run(git + ["add", "h"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "z"], check=True)
+        mid = subprocess.run(git + ["rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+        put(os.path.join(sh, "i"), "w\n")
+        subprocess.run(git + ["add", "i"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "w"], check=True)            # main moves on; mid is pushed
+        for command, reason in ((f"git push origin {mid}:refs/heads/other", "only main"),
+                                (f"git push origin {mid[:12]}:main", "only main"),
+                                (f"git push origin {'0' * 40}:main", "is not a commit"),
+                                (f"git push origin +{mid}:main", "refspec")):
+            with self.subTest(command=command):
+                code, _, err = self.e.client(self.e.core, "-n", "-C", "../..", "mac", command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        code, _, err = self.e.client(self.e.core, "-n", "-C", "../..", "mac", f"git push origin {mid}:refs/heads/main")
+        self.assertEqual(code, 0, err)
+        served_head = subprocess.run(["git", "-C", os.path.join(served, "grp", "shared.git"), "rev-parse", "main"],
+                                     capture_output=True, text=True).stdout.strip()
+        self.assertEqual((served_head, tracking()), (mid, mid))             # exactly that commit, and the ref follows
 
     def test_own_host_with_a_path(self):
         """7 Dec: the bridge's own hosts (the owner's NAS) sit in its config, beside remote.toml; `path` comes first."""
