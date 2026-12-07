@@ -234,6 +234,8 @@ PUSH_OPTS_KEPT = {"-q", "--quiet", "-v", "--verbose", "-n", "--dry-run", "--tags
 PUSH_OPTS_DROPPED = {"-u", "--set-upstream"}     # meaningless when the bridge pushes to the checked URL itself
 REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:/~-]*$")
 REFSPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@{}^~-]*(:[A-Za-z0-9][A-Za-z0-9._/-]*)?$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+NAMED_PUSH_OPTS = {"-q", "--quiet", "-v", "--verbose", "-n", "--dry-run", "--atomic", "--porcelain"}   # no tags
 PUSH_URL_RE = re.compile(r"^(?:ssh://git@(?P<h1>[A-Za-z0-9.-]+)(?::\d+)?/|git@(?P<h2>[A-Za-z0-9.-]+):)[A-Za-z0-9._/~-]+$")
 
 
@@ -758,6 +760,21 @@ class Bridge:
         self.rsync = expand(c.get("rsync", "/usr/bin/rsync"))
         self.key_dir = expand(c.get("key_dir", "~/.ssh"))   # a copy may not hold a hard link to a file here
         self.held_hosts = set(c.get("held_hosts", []))      # remote.toml names: every command there waits for an OK
+        # Named pushes of a repository above the worker's folder (7 Dec: one worker pushes the shared repository for
+        # the workers nested in it): worker -> [{repo, url, branches}]. Only that repository (named with -C), only that
+        # URL, only those branches; no tags, no force. A read or run grant on the URL's host is needed too.
+        self.git_push_repos = {}
+        for w, entries in c.get("git_push_repos", {}).items():
+            for e in entries:
+                url, branches = e["url"], list(e["branches"])
+                if not PUSH_URL_RE.match(url) or not branches or not all(BRANCH_RE.match(b) for b in branches):
+                    raise SystemExit(f"{cfg_path}: git_push_repos.{w}: a url git@host:path and branch names expected")
+                self.git_push_repos.setdefault(w, []).append(
+                    {"repo": os.path.realpath(expand(e["repo"])), "url": url, "branches": branches})
+        # The bridge's own hosts, beside remote.toml (the owner's own machines, which stay out of the team's table):
+        # the same fields as a remote.toml section, plus `path` (the PATH set before the command, for hosts whose
+        # tools live in /opt/bin). A name in both tables refuses both tables, as an error in remote.toml does.
+        self.own_hosts = c.get("hosts", {})
         self.git = expand(c.get("git", "/usr/bin/git"))
         self.git_ssh = expand(c.get("git_ssh", c.get("ssh", "/usr/bin/ssh")))
         self.protect = [expand(p) for p in c.get("protect", [])] + [
@@ -851,7 +868,14 @@ class Bridge:
             fmt = data.get("format") or data.get("version") or data.get("schema")
             if fmt != REMOTE_FORMAT:
                 raise ValueError(f"format {fmt!r}, expected {REMOTE_FORMAT!r}")
-            for name, h in (data.get("hosts") or {}).items():
+            team = data.get("hosts") or {}
+            both = sorted(set(team) & set(self.own_hosts))
+            if both:
+                raise ValueError(f"host {both[0]!r} is both in remote.toml and in the bridge's config")
+            for name, h in list(team.items()) + list(self.own_hosts.items()):
+                p = h.get("path")
+                if p is not None and not (isinstance(p, str) and re.fullmatch(r"/[A-Za-z0-9_./:-]*", p)):
+                    raise ValueError(f"hosts.{name}.path must be a plain PATH (/dir:/dir...)")
                 w = h.get("wrapper")
                 if w is not None and not (isinstance(w, list) and all(isinstance(x, str) for x in w)):
                     raise ValueError(f"hosts.{name}.wrapper must be a list of strings")
@@ -867,6 +891,7 @@ class Bridge:
                     "enabled": h.get("enabled", True) is not False,
                     "time_cap": parse_duration(lim["time_cap"]) if lim.get("time_cap") else None,
                     "concurrent": int(lim.get("concurrent") or 0),
+                    "path": p,
                 }
             for name, h in list(hosts.items()):           # every other name of a server finds the same section
                 for a in h["aliases"]:
@@ -971,6 +996,8 @@ class Bridge:
             script = (f"mkdir -p .cjt-exec/jobs; {{ echo \"START $(date -u +%FT%TZ)\"; {remote}; "
                       f"echo \"END $? $(date -u +%FT%TZ)\"; }} >> {log} 2>&1")
             remote = shlex.join(["tmux", "new-session", "-d", "-s", session, script])
+        if h.get("path"):             # the remote login shell finds bash, tmux and the wrapper there (e.g. a NAS's /opt/bin)
+            remote = f"PATH={shlex.quote(h['path'])}; export PATH; {remote}"
         return [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", h["ssh"], "--", remote], None
 
     def execute(self, argv, cwd, stdin, timeout, out_path, err_path, local=False, no_git_env=False):
@@ -1372,7 +1399,58 @@ class Bridge:
             err = f.read(LIMITS["err"])
         return code, status, out, err
 
+    def named_push(self, sp, worker, meta):
+        """The named repository this push is for (-C leads exactly to it), or None."""
+        entries = self.git_push_repos.get(worker)
+        if not entries or not meta.get("cwd"):
+            return None
+        p = os.path.realpath(os.path.join(os.path.realpath(sp.folder), os.path.expanduser(meta["cwd"])))
+        return next((e for e in entries if e["repo"] == p), None)
+
+    def git_push_named(self, sp, rid, worker, meta, push, cmd, start, e):
+        """Push one named repository above the worker's folder: its own .git, the named URL, the named branches."""
+        remote, refspecs, opts = push
+        repo, what = e["repo"], "push"
+        bad = [o for o in opts if o not in NAMED_PUSH_OPTS]
+        if bad:
+            raise Refused(what, f"{bad[0]} is not allowed for {os.path.basename(repo)} (no tags without "
+                                f"{self.owner_name}'s OK)")
+        gd = os.path.join(repo, ".git")
+        if os.path.islink(gd) or not os.path.isdir(gd) or not all(
+                os.path.lexists(os.path.join(gd, n)) for n in ("HEAD", "config", "objects")):
+            raise Refused(what, f"{repo} has no repository folder of its own")
+        rc, top = self.git_out(repo, "rev-parse", "--show-toplevel", exact=True)
+        if rc or os.path.realpath(top) != repo:
+            raise Refused(what, f"{repo} is not a repository of its own")
+        alt = os.path.join(gd, "objects", "info", "alternates")
+        if os.path.exists(alt) and os.path.getsize(alt) > 0:
+            raise Refused(what, "the repository borrows objects from elsewhere (alternates)")
+        rc, rewrites = self.git_out(repo, "config", "--get-regexp", r"^url\.", exact=True)
+        if rewrites:
+            raise Refused(what, "url.*.insteadOf / pushInsteadOf in the repository's config (they could redirect it)")
+        rc, url = self.git_out(repo, "ls-remote", "--get-url", remote, exact=True)
+        if url != e["url"]:
+            raise Refused(what, f"{os.path.basename(repo)} goes only to {e['url']}")
+        if not refspecs:
+            rc, branch = self.git_out(repo, "symbolic-ref", "--short", "-q", "HEAD", exact=True)
+            refspecs = [branch] if rc == 0 else []
+        for r in refspecs or ["(none)"]:
+            src, _, dst = r.partition(":")
+            if src not in e["branches"] or dst not in ("", src):
+                raise Refused(what, f"only {', '.join(e['branches'])} of {os.path.basename(repo)} (asked: {r})")
+        m = PUSH_URL_RE.match(url)
+        host = m.group("h1") or m.group("h2")
+        self.grant_mode(worker, host)
+        argv = self.git_base(repo, exact=True) + ["push", *opts, url, *refspecs]
+        # the sandbox's own folder is the named repository: git reads and updates its .git, nothing of the worker's
+        code, status, out, err = self.with_keys(sp, rid, argv, repo, repo, parse_duration("10m"), git=True)
+        self.answer(sp, rid, status, code, "" if code == 0 else "git push failed", out=out, err=err)
+        self.log(start, worker, "mac", "push", f"git push to {host} (named: {repo})", str(code), rid, cmd)
+
     def git_push(self, sp, rid, worker, meta, push, cmd, start):
+        named = self.named_push(sp, worker, meta)
+        if named:
+            return self.git_push_named(sp, rid, worker, meta, push, cmd, start, named)
         remote, refspecs, opts = push
         folder, repo, url, host = self.checked_remote(sp, worker, meta, remote, "push", self.git_push_hosts)
         if not refspecs:
@@ -1785,6 +1863,7 @@ def main():
                           "remote_toml": b.remote_toml, "remote_error": err, "hosts": hosts,
                           "hold": {p: sorted(s) if s else "all" for p, s in b.holds.programs.items()},
                           "hold_stop": b.holds.stop, "git_push_hosts": b.git_push_hosts,
+                          "git_push_repos": b.git_push_repos, "own_hosts": sorted(b.own_hosts),
                           "git_fetch_hosts": b.git_fetch_hosts, "copy_workers": b.copy_workers,
                           "copy_targets": b.copy_targets,
                           "copy_targets_not_in_remote_toml": sorted(set(b.copy_targets) - set(hosts)),

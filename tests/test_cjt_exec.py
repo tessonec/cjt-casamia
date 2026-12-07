@@ -93,15 +93,20 @@ class Env:
         self.w2 = os.path.join(r, "work", "w2")           # a worker with run grants
         self.nobody = os.path.join(r, "work", "nobody")   # a folder with no roster row
         self.nogrant = os.path.join(r, "work", "w3")      # a worker without grants
-        for d in (self.w1, self.w2, self.nobody, self.nogrant):
+        self.shared = os.path.join(r, "work", "shared")      # a repository with two workers nested in it
+        self.core = os.path.join(self.shared, "workers", "core")   # may push it (named in the config)
+        self.acct = os.path.join(self.shared, "workers", "acct")   # may not
+        for d in (self.w1, self.w2, self.nobody, self.nogrant, self.core, self.acct):
             os.makedirs(d)
             open(os.path.join(d, "CLAUDE.md"), "w").close()
         put(os.path.join(self.w1, "hello.txt"), "hello\n")
         self.secret = os.path.join(r, "secret.txt")
         put(self.secret, "TOP-SECRET\n")
         self.kit = os.path.join(r, "kit.json")
-        put(self.kit, json.dumps({"owners": {self.w1: "w1", self.w2: "w2", self.nogrant: "w3"},
-                                  "grants": {"w1": {"mac": "read"},
+        put(self.kit, json.dumps({"owners": {self.w1: "w1", self.w2: "w2", self.nogrant: "w3", self.core: "core",
+                                             self.acct: "acct"},
+                                  "grants": {"w1": {"mac": "read"}, "core": {"git.example.org": "read", "nas": "run"},
+                                             "acct": {"mac": "run", "git.example.org": "run"},
                                              "w2": {"mac": "run", "srv1": "run", "srv1.long": "run",
                                                     "srv2": "run", "srv3": "run", "srv4": "run", "git.example.org": "run",
                                                     "code.example.com": "run"}}}))
@@ -168,6 +173,11 @@ class Env:
             rsync = "{self.bin}/rsync"
             key_dir = "{self.keys}"
             held_hosts = ["srv4"]
+            git_push_repos = {{ "core" = [{{ repo = "{self.shared}", url = "git@git.example.org:grp/shared.git", branches = ["main"] }}] }}
+            [hosts.nas]
+            ssh = "nas.example"
+            path = "/opt/bin:/usr/bin:/bin"
+            wrapper = ["{self.guard}", "--"]
             [[hold]]
             program = "tool"
             sub = ["build", "update"]
@@ -449,6 +459,68 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(self.ssh_calls(), [], "a refused push reached ssh")
         code, out, err = self.e.client(self.e.w2, "-n", "mac", "printenv SSH_AUTH_SOCK; echo end")
         self.assertEqual(out, b"end\n", err)                                # any other Mac command: no agent
+
+    def test_named_push_of_the_repository_above(self):
+        """7 Dec: one worker pushes the shared repository its folder (and another worker's) is nested in. Only that
+        worker, only with -C to exactly that repository, only its named URL and branch; no tags, no force."""
+        os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        sh = self.e.shared
+        git = ["git", "-C", sh, "-c", "user.email=t@example.org", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q", "-b", "main", sh], check=True)
+        put(os.path.join(sh, "f"), "x\n")
+        subprocess.run(git + ["add", "f"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "x"], check=True)
+        subprocess.run(git + ["branch", "other"], check=True)
+        subprocess.run(git + ["remote", "add", "origin", "git@git.example.org:grp/shared.git"], check=True)
+        refused = [  # (folder, -C, command, reason)
+            (self.e.core, "../..", "git push --tags origin main", "--tags"),
+            (self.e.core, "../..", "git push --follow-tags origin main", "--follow-tags"),
+            (self.e.core, "../..", "git push origin other", "only main"),
+            (self.e.core, "../..", "git push origin main:other", "only main"),
+            (self.e.core, "../..", "git push origin HEAD", "only main"),
+            (self.e.core, "../..", "git push --force origin main", "--force"),
+            (self.e.core, "../..", "git push origin +main", "refspec"),
+            (self.e.core, ".", "git push origin main", "not inside your own folder"),   # not named: the usual rule
+            (self.e.acct, "../..", "git push origin main", "only from your own folder"),  # not Core
+        ]
+        for folder, c, command, reason in refused:
+            with self.subTest(command=command, folder=os.path.basename(folder)):
+                code, _, err = self.e.client(folder, "-n", "-C", c, "mac", command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        self.assertEqual(self.ssh_calls(), [], "a refused push reached ssh")
+        code, _, err = self.e.client(self.e.core, "-n", "-C", "../..", "mac", "git push origin main")
+        self.assertNotEqual(code, 126, err)                                   # not refused (the fake server fails it)
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 1, err)
+        self.assertIn("git@git.example.org", calls[0])
+        self.assertIn("grp/shared.git", calls[0])
+        self.assertTrue(any("\tpush\tgit push to git.example.org (named: " in l for l in self.e.log_lines()))
+        subprocess.run(git + ["remote", "set-url", "origin", "git@git.example.org:grp/elsewhere.git"], check=True)
+        code, _, err = self.e.client(self.e.core, "-n", "-C", "../..", "mac", "git push origin main")
+        self.assertEqual(code, 126, err)
+        self.assertIn("goes only to", err)
+        subprocess.run(git + ["remote", "set-url", "origin", "git@git.example.org:grp/shared.git"], check=True)
+        subprocess.run(git + ["config", "url.git@other.example.net:.pushInsteadOf", "git@git.example.org:"], check=True)
+        code, _, err = self.e.client(self.e.core, "-n", "-C", "../..", "mac", "git push origin main")
+        self.assertEqual(code, 126, err)
+        self.assertIn("insteadOf", err)
+        self.assertEqual(len(self.ssh_calls()), 1)
+
+    def test_own_host_with_a_path(self):
+        """7 Dec: the bridge's own hosts (the owner's NAS) sit in its config, beside remote.toml; `path` comes first."""
+        code, out, err = self.e.client(self.e.core, "-n", "nas", "echo $PATH")
+        self.assertEqual((code, out), (0, b"/opt/bin:/usr/bin:/bin\n"), err)
+        sent = get(self.e.ssh_log).splitlines()
+        self.assertIn("nas.example", sent)
+        self.assertTrue(sent[-1].startswith("PATH=/opt/bin:/usr/bin:/bin; export PATH; "), sent[-1])
+        self.assertIn("GUARD --", get(self.e.guard_log))
+        with open(self.e.remote, "a") as f:                                   # the same name in both tables
+            f.write('[hosts.nas]\nssh = "other.example"\nwrapper = ["x"]\n')
+        code, _, err = self.e.client(self.e.core, "-n", "nas", "true")
+        self.assertEqual(code, 126, err)
+        self.assertIn("both in remote.toml and in the bridge", err)
 
     def test_git_fetch(self):
         os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
