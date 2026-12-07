@@ -528,7 +528,8 @@ def check_run(cmd, depth=0, holds=NO_HOLDS):
 
 READ_SIMPLE = {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "df", "du", "ps", "uptime", "free",
                "stat", "file", "pwd", "whoami", "id", "hostname", "uname", "nproc", "date", "echo", "lscpu",
-               "pgrep", "readlink", "realpath"}
+               "pgrep", "readlink", "realpath",
+               "sha256sum", "sha1sum", "md5sum", "b2sum"}   # checksums only read (7 Dec: duplicates found by hash)
 SYSTEMCTL_READ = {"status", "show", "cat", "is-active", "is-enabled", "list-units", "list-timers"}
 SYSTEMCTL_BAD = ("-H", "--host", "-M", "--machine")
 FIND_BAD = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}

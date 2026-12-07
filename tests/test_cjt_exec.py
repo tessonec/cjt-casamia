@@ -294,7 +294,9 @@ class TestChecks(unittest.TestCase):
                     "--grep 'GET /health' -n 50", "journalctl --user-unit x -n20 -o short-iso",
                     "journalctl --unit=x --since=today -q", "loginctl show-user bdlt -p Linger",
                     "loginctl show-user bdlt --property=Linger --value",
-                    "grep -E ':(0050|2553) [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"):
+                    "grep -E ':(0050|2553) [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6",
+                    "sha256sum '/volume1/a b.jpg' /volume1/c.mp4", "md5sum x", "sha1sum -b x", "b2sum x",
+                    "find /volume1/x -path /volume1/x/db -prune -o -type f -printf '%s\\t%p\\n'"):
             with self.subTest(read_ok=cmd):
                 X.check_read(cmd)
         for cmd in ("ls | head", "ls > f", "rm x", "git -c x=y log", "git log --output=f", "git push",
