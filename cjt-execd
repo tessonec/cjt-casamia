@@ -1306,6 +1306,8 @@ class Bridge:
         s = shlex.quote(j["session"])
         remote = (f"tmux has-session -t {s} 2>/dev/null && echo state=running || echo state=ended; "
                   f"tail -n 50 .cjt-exec/jobs/{s}.log")
+        if h.get("path"):             # 8 Dec: DSM's tmux is in /usr/local/bin, off the plain ssh PATH ("ended" while running)
+            remote = f"PATH={shlex.quote(h['path'])}; export PATH; {remote}"
         argv = [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", h["ssh"], "--", remote]
         out_path = os.path.join(self.log_dir, "out", rid + ".out")
         err_path = os.path.join(self.log_dir, "out", rid + ".err")

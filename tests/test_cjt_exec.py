@@ -566,6 +566,15 @@ class TestBridge(unittest.TestCase):
         self.assertTrue(sent[-1].startswith("PATH=/opt/bin:/usr/bin:/bin; export PATH; "), sent[-1])
         self.assertIn(" /bin/sh -c ", sent[-1])                              # 8 Dec: the host's own shell (no bash on ADM)
         self.assertIn("GUARD --", get(self.e.guard_log))
+        # 8 Dec: a long job's state is asked with the host's PATH too (DSM's tmux is off the plain ssh PATH)
+        rid = "20261208T015509Z-1-abcd1234"
+        os.makedirs(os.path.join(self.e.logs, "jobs"), exist_ok=True)
+        put(os.path.join(self.e.logs, "jobs", rid + ".json"),
+            json.dumps({"worker": "core", "host": "nas", "session": "core-" + rid, "start": "x"}))
+        code, out, err = self.e.client(self.e.core, "job", rid)       # the fake host has no such log: tail fails
+        self.assertNotEqual(code, 126, err)
+        sent = get(self.e.ssh_log).splitlines()[-1]
+        self.assertTrue(sent.startswith("PATH=/opt/bin:/usr/bin:/bin; export PATH; tmux has-session -t "), sent)
         with open(self.e.remote, "a") as f:                                   # the same name in both tables
             f.write('[hosts.nas]\nssh = "other.example"\nwrapper = ["x"]\n')
         code, _, err = self.e.client(self.e.core, "-n", "nas", "true")
