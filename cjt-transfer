@@ -3,10 +3,16 @@
 #
 #   cjt-transfer list                      the routes this machine may pull
 #   cjt-transfer pull ROUTE SOURCE [-n]    copy SOURCE of ROUTE here; -n: a dry run that only lists
+#   cjt-transfer home ROUTE SOURCE         for a home-only source: is it on the home network now? (exit 0 yes, 75 no)
 #
 # Routes file: ~/.config/cjt-transfer/routes (or $CJT_TRANSFER_ROUTES), one entry per line, '#' comments:
 #   pull    ROUTE SOURCE USER@ADDRESS KEYFILE DEST    a source to pull from, with this machine's key for it
 #   exclude ROUTE PATTERN                            an --exclude for every pull of ROUTE (a pattern may start with #)
+#   home    ROUTE SOURCE LANPREFIX                   home-only: pull only while Tailscale reaches the source directly
+#                                                    at an address starting with LANPREFIX (e.g. 10.0.0.); checked
+#                                                    before the start and every 5 min during it; away: exit 75, and a
+#                                                    running copy stops (--partial keeps the part; the next run resumes)
+#   limit   ROUTE SOURCE KBPS                        rsync --bwlimit=KBPS (KiB/s) for that source
 #
 # The other side locks each key to one folder (authorized_keys: from=<this address>, command="rrsync -ro <folder>"),
 # so the remote path is always that folder. Fixed flags, never --delete or anything else that removes files; the
@@ -16,18 +22,48 @@ set -u
 ROUTES=${CJT_TRANSFER_ROUTES:-$HOME/.config/cjt-transfer/routes}
 NAME_RE='^[a-z][a-z0-9-]*$'
 
+AWAY=75                                     # EX_TEMPFAIL: not at home now, try again later
+TAILSCALE=${CJT_TRANSFER_TAILSCALE:-tailscale}
+CHECK_EVERY=${CJT_TRANSFER_CHECK_EVERY:-300}  # seconds between home checks during a home-only copy
+
 die() { echo "cjt-transfer: $*" >&2; exit 2; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 entries() {   # entries KIND: the routes file's lines of that kind; a comment is a line starting with # or " # ..."
   sed -e 's/^[[:space:]]*#.*//' -e 's/[[:space:]]#[[:space:]].*//' "$ROUTES" | awk -v k="$1" '$1 == k'
 }
-case ${1:-} in list | pull)
+# one value of a per-source line (home, limit): field 4 of "KIND ROUTE SOURCE VALUE"; refuses doubles
+source_value() {
+  v=$(entries "$1" | awk -v r="$2" -v s="$3" '$2 == r && $3 == s { print $4 }')
+  [ "$(printf '%s' "$v" | grep -c .)" -le 1 ] || die "route '$2' source '$3': two '$1' lines"
+  printf '%s' "$v"
+}
+# at_home ADDRESS PREFIX: Tailscale reaches ADDRESS directly at a PREFIX address (a pong "via <LAN ip>:<port>").
+# Not via DERP and not via a public address. Tailscale checks the node key, so only the real source can answer there.
+at_home() {
+  pong=$("$TAILSCALE" ping -c 5 --timeout 5s "$1" 2>&1 | grep -F " via $2" | tail -n 1)
+  [ -n "$pong" ]
+}
+case ${1:-} in list | pull | home)
   [ -r "$ROUTES" ] || die "no routes file ($ROUTES): this machine has no copy routes" ;;
 esac
 
 case ${1:-} in
 list)
   entries pull | awk '{ printf "%-10s %-16s from %s into %s\n", $2, $3, $4, $6 }'
+  entries home | awk '{ printf "%-10s %-16s home only (%s*)\n", $2, $3, $4 }'
+  entries limit | awk '{ printf "%-10s %-16s at most %s KiB/s\n", $2, $3, $4 }'
   exit 0 ;;
+home)
+  [ $# -eq 3 ] || die "usage: cjt-transfer home ROUTE SOURCE"
+  printf '%s\n' "$2" | grep -Eq "$NAME_RE" || die "not a route name: $2"
+  printf '%s\n' "$3" | grep -Eq "$NAME_RE" || die "not a source name: $3"
+  prefix=$(source_value home "$2" "$3") || exit 2      # die in $(...) only ends the subshell
+  [ -n "$prefix" ] || die "route '$2' source '$3' is not home-only"
+  addr=$(entries pull | awk -v r="$2" -v s="$3" '$2 == r && $3 == s { print $4; exit }')
+  addr=${addr#*@}
+  [ -n "$addr" ] || die "no route '$2' with source '$3' here (cjt-transfer list)"
+  if at_home "$addr" "$prefix"; then echo "home: $pong"; exit 0; fi
+  echo "away: no direct pong from $addr via $prefix*"; exit $AWAY ;;
 pull)
   [ $# -ge 3 ] && [ $# -le 4 ] || die "usage: cjt-transfer pull ROUTE SOURCE [-n]"
   route=$2 source=$3 dry=
@@ -52,24 +88,71 @@ pull)
   esac
   case /$dest/ in */../* | */./*) die "route '$route': no . or .. in the destination" ;; esac
   [ -r "$key" ] || die "route '$route': no key file $key"
+  prefix=$(source_value home "$route" "$source") || exit 2   # a doubled home line must not drop the gate
+  if [ -n "$prefix" ]; then
+    printf '%s\n' "$prefix" | grep -Eq '^([0-9]{1,3}\.){1,3}$' ||
+      die "route '$route' source '$source': a home prefix is 1 to 3 numbers, each with a dot (e.g. 10.0.0.)"
+  fi
+  bw=$(source_value limit "$route" "$source") || exit 2
+  if [ -n "$bw" ]; then
+    printf '%s\n' "$bw" | grep -Eq '^[1-9][0-9]*$' || die "route '$route' source '$source': a limit is KiB/s, a number"
+    bw=--bwlimit=$bw
+  fi
   set -f
   excl=
   for p in $(entries exclude | awk -v r="$route" '$2 == r && $3 != "" { print $3 }'); do
     excl="$excl --exclude=$p"
   done
+  if [ -n "$prefix" ] && ! at_home "${remote#*@}" "$prefix"; then
+    echo "AWAY $(now) $route $source: not on the home network (no direct pong via $prefix*), not started"
+    exit $AWAY
+  fi
   mkdir -p "$dest" || die "cannot make $dest"
+  # The lock holds the runner's PID. A lock whose PID is gone (the box rebooted mid-copy) is taken over, so a
+  # standing pull never stays blocked; a lock without a PID is another run's, and is left alone.
   lock=$HOME/.cache/cjt-transfer/$route-$source.lock
   mkdir -p "${lock%/*}"
-  mkdir "$lock" 2>/dev/null || die "route '$route' source '$source' is already running (lock $lock)"
-  trap 'rmdir "$lock"' EXIT
-  trap 'exit 130' INT TERM HUP
-  echo "START $(date -u +%Y-%m-%dT%H:%M:%SZ) $route $source${dry:+ (dry run)}"
+  if ! mkdir "$lock" 2>/dev/null; then
+    old=$(cat "$lock/pid" 2>/dev/null) || old=
+    case $old in '' | *[!0-9]*) die "route '$route' source '$source' is already running (lock $lock)" ;; esac
+    if kill -0 "$old" 2>/dev/null || [ -d "/proc/$old" ]; then
+      die "route '$route' source '$source' is already running (lock $lock, pid $old)"
+    fi
+    rm -f "$lock/pid" && rmdir "$lock" && mkdir "$lock" ||
+      die "route '$route' source '$source': cannot take over the stale lock $lock"
+    echo "STALE $(now) $route $source: took over the lock of pid $old (gone)"
+  fi
+  echo $$ > "$lock/pid"
+  pid=
+  trap 'rm -f "$lock/pid"; rmdir "$lock"' EXIT
+  trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; exit 130' INT TERM HUP
+  echo "START $(now) $route $source${dry:+ (dry run)}${prefix:+ (home only)}${bw:+ ($bw)}"
   # shellcheck disable=SC2086
-  rsync -a -v --partial $dry $excl \
+  rsync -a -v --partial $dry $bw $excl \
     -e "ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
-    "$remote:" "$dest/"
+    "$remote:" "$dest/" &
+  pid=$!
+  left=
+  if [ -n "$prefix" ]; then
+    waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 2; waited=$((waited + 2))
+      [ "$waited" -ge "$CHECK_EVERY" ] || continue
+      waited=0
+      kill -0 "$pid" 2>/dev/null || break
+      if ! at_home "${remote#*@}" "$prefix"; then
+        left=1
+        echo "AWAY $(now) $route $source: left the home network, stopping (the next run resumes)"
+        kill "$pid" 2>/dev/null
+        break
+      fi
+    done
+  fi
+  wait "$pid"
   code=$?
-  echo "END $code $(date -u +%Y-%m-%dT%H:%M:%SZ) $route $source"
+  pid=
+  echo "END $code $(now) $route $source"
+  [ -n "$left" ] && exit $AWAY
   exit $code ;;
 *)
   sed -n '2,6s/^# \{0,1\}//p' "$0" >&2

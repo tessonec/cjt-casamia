@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,8 +20,25 @@ class Transfer(unittest.TestCase):
         os.makedirs(self.bin)
         self.args = os.path.join(self.root, "rsync.args")
         with open(os.path.join(self.bin, "rsync"), "w") as f:
-            f.write(f'#!/bin/sh\nfor a; do printf "%s\\n" "$a"; done > "{self.args}"\nexit "${{FAKE_RSYNC_CODE:-0}}"\n')
+            f.write(f'#!/bin/sh\nfor a; do printf "%s\\n" "$a"; done > "{self.args}"\n'
+                    '[ -n "${FAKE_RSYNC_SLEEP:-}" ] && exec sleep "$FAKE_RSYNC_SLEEP"\n'
+                    'exit "${FAKE_RSYNC_CODE:-0}"\n')
         os.chmod(os.path.join(self.bin, "rsync"), 0o755)
+        # a fake tailscale: `ping` answers per line of the file "where" (one line per call; the last line repeats)
+        self.where = os.path.join(self.root, "where")
+        self.pings = os.path.join(self.root, "pings")
+        self.tailscale = os.path.join(self.bin, "fake-tailscale")
+        with open(self.tailscale, "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> "{self.pings}"\nn=$(grep -c . "{self.pings}")\n'
+                    f'w=$(sed -n "${{n}}p" "{self.where}"); [ -n "$w" ] || w=$(tail -n 1 "{self.where}")\n'
+                    'case $w in\n'
+                    '  home)   echo "pong from mac (100.64.0.1) via 10.0.0.23:41641 in 2ms" ;;\n'
+                    '  derp)   echo "pong from mac (100.64.0.1) via DERP(zrh) in 30ms" ;;\n'
+                    '  public) echo "pong from mac (100.64.0.1) via 85.1.2.3:41641 in 20ms" ;;\n'
+                    '  *)      echo "timeout" >&2; exit 1 ;;\n'
+                    'esac\n')
+        os.chmod(self.tailscale, 0o755)
+        self.set_where("home")
         for k in ("photos-box", "archive-box"):
             open(os.path.join(self.home, ".ssh", k), "w").close()
         self.write_routes(
@@ -42,12 +60,24 @@ class Transfer(unittest.TestCase):
         with open(os.path.join(self.home, ".config", "cjt-transfer", "routes"), "w") as f:
             f.write(text)
 
-    def run_it(self, *args, code=None):
-        env = {"HOME": self.home, "PATH": f"{self.bin}:/usr/bin:/bin"}
+    def set_where(self, *lines):
+        with open(self.where, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        if os.path.exists(self.pings):
+            os.remove(self.pings)
+
+    def run_it(self, *args, code=None, **extra):
+        env = {"HOME": self.home, "PATH": f"{self.bin}:/usr/bin:/bin", "CJT_TRANSFER_TAILSCALE": self.tailscale}
         if code is not None:
             env["FAKE_RSYNC_CODE"] = str(code)
-        p = subprocess.run([os.environ.get("TEST_SH", "sh"), SCRIPT, *args], env=env, capture_output=True, text=True)
+        env.update({k: str(v) for k, v in extra.items()})
+        p = subprocess.run([os.environ.get("TEST_SH", "sh"), SCRIPT, *args], env=env, capture_output=True, text=True,
+                           timeout=60)
         return p.returncode, p.stdout, p.stderr
+
+    def home_routes(self, extra=""):
+        self.write_routes("pull archive mac tessonec@100.64.0.1 ~/.ssh/archive-box ~/Transfer/archive/mac\n"
+                          "home archive mac 10.0.0.\n" + extra)
 
     def sent(self):
         with open(self.args) as f:
@@ -127,6 +157,105 @@ class Transfer(unittest.TestCase):
         code, _, err = self.run_it("list")
         self.assertEqual(code, 2)
         self.assertIn("no routes file", err)
+
+    # --- home-only sources, limits, stale locks (8 Dec: Sync-Backup only while Claudio is at home) ---
+
+    def test_home_only_starts_only_on_a_direct_lan_pong(self):
+        self.home_routes()
+        for where in ("derp", "public", "timeout"):
+            with self.subTest(where=where):
+                self.set_where(where)
+                if os.path.exists(self.args):
+                    os.remove(self.args)
+                code, out, err = self.run_it("pull", "archive", "mac")
+                self.assertEqual(code, 75, err)
+                self.assertIn("AWAY ", out)
+                self.assertFalse(os.path.exists(self.args), "rsync ran away from home")
+                self.assertFalse(os.path.exists(os.path.join(self.home, ".cache", "cjt-transfer", "archive-mac.lock")))
+        self.set_where("home")
+        code, out, err = self.run_it("pull", "archive", "mac")
+        self.assertEqual(code, 0, err)
+        self.assertIn("(home only)", out)
+        with open(self.pings) as f:
+            self.assertIn("ping -c 5 --timeout 5s 100.64.0.1", f.read())
+        self.assertEqual(self.sent()[-2], "tessonec@100.64.0.1:")
+
+    def test_a_route_without_home_line_never_pings(self):
+        self.set_where("derp")
+        code, _, err = self.run_it("pull", "photos", "mac")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(self.pings))
+
+    def test_home_check_command(self):
+        self.home_routes()
+        code, out, _ = self.run_it("home", "archive", "mac")
+        self.assertEqual(code, 0)
+        self.assertIn("home: pong from mac", out)
+        self.set_where("derp")
+        code, out, _ = self.run_it("home", "archive", "mac")
+        self.assertEqual(code, 75)
+        self.assertIn("away", out)
+        code, _, err = self.run_it("home", "archive", "box")
+        self.assertEqual(code, 2)
+        self.assertIn("not home-only", err)
+
+    def test_leaving_home_stops_the_copy(self):
+        self.home_routes()
+        self.set_where("home", "home", "derp")      # the start check, one check during the copy, then away
+        t = time.time()
+        code, out, err = self.run_it("pull", "archive", "mac", FAKE_RSYNC_SLEEP=40, CJT_TRANSFER_CHECK_EVERY=2)
+        self.assertLess(time.time() - t, 30, "the copy was not stopped")
+        self.assertEqual(code, 75, err)
+        self.assertIn("left the home network", out)
+        self.assertIn("END ", out)
+        self.assertIn("--partial", self.sent())
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".cache", "cjt-transfer", "archive-mac.lock")))
+
+    def test_limit(self):
+        self.home_routes("limit archive mac 40000\n")
+        code, out, err = self.run_it("pull", "archive", "mac", "-n")
+        self.assertEqual(code, 0, err)
+        self.assertIn("--bwlimit=40000", self.sent())
+        self.assertIn("-n", self.sent())
+
+    def test_home_and_limit_refusals(self):
+        cases = [
+            ("home archive mac 10.0.0\n", "home prefix"),
+            ("home archive mac 10.0.0.*\n", "home prefix"),
+            ("home archive mac 10.0.0.\nhome archive mac 10.0.0.\n", "two 'home' lines"),
+            ("limit archive mac 40M\n", "a limit is KiB/s"),
+            ("limit archive mac 0\n", "a limit is KiB/s"),
+            ("limit archive mac 1\nlimit archive mac 2\n", "two 'limit' lines"),
+        ]
+        for extra, why in cases:
+            with self.subTest(extra=extra):
+                self.write_routes("pull archive mac tessonec@100.64.0.1 ~/.ssh/archive-box ~/Transfer/archive/mac\n"
+                                  + extra)
+                if os.path.exists(self.args):
+                    os.remove(self.args)
+                code, _, err = self.run_it("pull", "archive", "mac")
+                self.assertEqual(code, 2, err)
+                self.assertIn(why, err)
+                self.assertFalse(os.path.exists(self.args), "rsync ran")
+
+    def test_stale_lock_is_taken_over_live_one_is_not(self):
+        lock = os.path.join(self.home, ".cache", "cjt-transfer", "photos-mac.lock")
+        os.makedirs(lock)
+        p = subprocess.Popen(["true"])
+        p.wait()                                        # a PID that is gone
+        with open(os.path.join(lock, "pid"), "w") as f:
+            f.write(f"{p.pid}\n")
+        code, out, err = self.run_it("pull", "photos", "mac")
+        self.assertEqual(code, 0, err)
+        self.assertIn("STALE ", out)
+        self.assertFalse(os.path.exists(lock))
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as f:
+            f.write(f"{os.getpid()}\n")                 # alive
+        code, _, err = self.run_it("pull", "photos", "mac")
+        self.assertEqual(code, 2)
+        self.assertIn("already running", err)
+        self.assertTrue(os.path.isdir(lock))
 
     def test_a_route_twice_is_refused(self):
         self.write_routes("pull photos mac tessonec@100.64.0.1 ~/.ssh/photos-box ~/Transfer/photos\n" * 2)
