@@ -1594,9 +1594,15 @@ class Bridge:
         if h["local"]:
             raise Refused("copy", "the target must be a server")
         prefixes = self.copy_targets.get(h["name"], [])
-        if not any((dest.rstrip("/") + "/").startswith(p) and dest.rstrip("/") + "/" != p for p in prefixes):
+        d = dest.rstrip("/") + "/"
+        # Under an allowed path: always. The allowed path itself (8 Dec, Servers 124628Z, utxo1:src/deploy/): only
+        # with its trailing slash and only for single files (checked below), so that a folder is never poured into
+        # a shared staging root, where it could overwrite another project's files.
+        at_root = dest.endswith("/") and d in prefixes
+        if not at_root and not any(d.startswith(p) and d != p for p in prefixes):
             raise Refused("copy", f"{h['name']}:{dest} is not under an allowed path "
-                                  f"({', '.join(prefixes) or 'none for this host'})")
+                                  f"({', '.join(prefixes) or 'none for this host'}); the path itself takes single "
+                                  f"files, written with its trailing slash")
         mode, _ = self.grant_mode(worker, target)
         if mode != "run":
             raise Refused("copy", f"copying to {target} needs a run grant there")
@@ -1607,6 +1613,9 @@ class Bridge:
             _, real = self.own_path(sp, os.path.join(rel, s), "copy")
             if not os.path.exists(real):
                 raise Refused("copy", f"no such file or folder: {s}")
+            if at_root and os.path.isdir(real):
+                raise Refused("copy", f"{h['name']}:{dest} is an allowed path itself: single files only there; "
+                                      f"copy the folder {s} into a subfolder of it")
             srcs.append(real + ("/" if s.endswith("/") and os.path.isdir(real) else ""))
         lists = [o for o in opts if o.startswith("--files-from=")]
         opts = [o for o in opts if not o.startswith("--files-from=")]

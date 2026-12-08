@@ -740,7 +740,10 @@ class TestBridge(unittest.TestCase):
         cases = [
             (self.e.w1, "rsync -a hello.txt srv1:deploy/x/", "may not copy"),       # not a copy worker
             (self.e.w2, "rsync -a build/ srv1:www/x/", "not under an allowed path"),
-            (self.e.w2, "rsync -a build/ srv1:deploy/", "not under an allowed path"),   # the prefix itself
+            (self.e.w2, "rsync -a build/ srv1:deploy/", "single files only"),   # the prefix itself: no folders
+            (self.e.w2, "rsync -a build srv1:deploy/", "single files only"),
+            (self.e.w2, "rsync -a build/app.py build/ srv1:deploy/", "single files only"),
+            (self.e.w2, "rsync -a build/app.py srv1:deploy", "not under an allowed path"),  # no slash: could be a file
             (self.e.w2, "rsync -a build/ srv1:deploy/../x", "plain path"),
             (self.e.w2, "rsync -a build/ srv1:/etc/x", "plain path"),
             (self.e.w2, "rsync -a build/ srv1:~/deploy/x", "plain path"),
@@ -767,6 +770,12 @@ class TestBridge(unittest.TestCase):
                 self.assertEqual(code, 126, err)
                 self.assertIn(reason, err)
         self.assertEqual(len(get(self.e.rsync_log).splitlines()), 2, "a refused copy reached rsync")
+        # 8 Dec (Servers 124628Z): a single file into the allowed path itself, written with its slash, is accepted
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "rsync -a build/app.py srv1:deploy/")
+        self.assertEqual(code, 0, err)
+        calls = get(self.e.rsync_log).splitlines()
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(calls[2].endswith(f" {os.path.realpath(build)}/app.py srv1.example:deploy/"), calls[2])
 
     def test_checkouts_under_build_are_not_workers(self):
         """6 Dec 15:01Z: from inside build/<project> (which has its own CLAUDE.md) the script spooled there, and the
