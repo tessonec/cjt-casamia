@@ -228,6 +228,25 @@ class Transfer(unittest.TestCase):
         self.assertIn("(only _speedtest)", out)
         self.assertTrue(os.path.isdir(os.path.join(self.home, "Transfer", "photos", "_speedtest")))
 
+    def test_skip_is_per_source(self):
+        self.write_routes("pull archive mac tessonec@100.64.0.1 ~/.ssh/archive-box ~/Transfer/archive/mac\n"
+                          "pull archive nas tessonec@100.64.0.2 ~/.ssh/archive-box ~/Transfer/archive/nas\n"
+                          "exclude archive .DS_Store\n"
+                          "skip archive nas @eaDir\n"
+                          "skip archive nas #recycle   # DSM's bin\n"
+                          "skip archive nas\n")
+        code, _, err = self.run_it("pull", "archive", "nas", "-n")
+        self.assertEqual(code, 0, err)
+        a = self.sent()
+        for p in (".DS_Store", "@eaDir", "#recycle"):
+            self.assertIn("--exclude=" + p, a)
+        self.assertNotIn("--exclude=", a)
+        code, _, err = self.run_it("pull", "archive", "mac", "-n")
+        self.assertEqual(code, 0, err)
+        a = self.sent()
+        self.assertIn("--exclude=.DS_Store", a)
+        self.assertNotIn("--exclude=@eaDir", a)                    # another source's skip does not apply
+
     def test_limit(self):
         self.home_routes("limit archive mac 40000\n")
         code, out, err = self.run_it("pull", "archive", "mac", "-n")

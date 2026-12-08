@@ -10,6 +10,7 @@
 # Routes file: ~/.config/cjt-transfer/routes (or $CJT_TRANSFER_ROUTES), one entry per line, '#' comments:
 #   pull    ROUTE SOURCE USER@ADDRESS KEYFILE DEST    a source to pull from, with this machine's key for it
 #   exclude ROUTE PATTERN                            an --exclude for every pull of ROUTE (a pattern may start with #)
+#   skip    ROUTE SOURCE PATTERN                     an --exclude for that source only (e.g. a NAS's own metadata)
 #   home    ROUTE SOURCE LANPREFIX                   home-only: pull only while Tailscale reaches the source directly
 #                                                    at an address starting with LANPREFIX (e.g. 10.0.0.); checked
 #                                                    before the start and every 5 min during it; away: exit 75, and a
@@ -117,6 +118,9 @@ pull)
   set -f
   excl=
   for p in $(entries exclude | awk -v r="$route" '$2 == r && $3 != "" { print $3 }'); do
+    excl="$excl --exclude=$p"
+  done
+  for p in $(entries skip | awk -v r="$route" -v s="$source" '$2 == r && $3 == s && $4 != "" { print $4 }'); do
     excl="$excl --exclude=$p"
   done
   if [ -n "$prefix" ] && ! at_home "${remote#*@}" "$prefix"; then
