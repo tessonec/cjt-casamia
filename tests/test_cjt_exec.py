@@ -173,7 +173,7 @@ class Env:
             git_push_hosts = {{ "git.example.org" = ["*"], "code.example.com" = ["presenter"] }}
             git_fetch_hosts = {{ "git.example.org" = ["w2"] }}
             copy_workers = ["w2"]
-            copy_targets = {{ "srv1" = ["deploy/"] }}
+            copy_targets = {{ "srv1" = ["deploy/", "/local/scratch/proj/deploy/"] }}
             rsync = "{self.bin}/rsync"
             key_dir = "{self.keys}"
             held_hosts = ["srv4"]
@@ -745,7 +745,11 @@ class TestBridge(unittest.TestCase):
             (self.e.w2, "rsync -a build/app.py build/ srv1:deploy/", "single files only"),
             (self.e.w2, "rsync -a build/app.py srv1:deploy", "not under an allowed path"),  # no slash: could be a file
             (self.e.w2, "rsync -a build/ srv1:deploy/../x", "plain path"),
-            (self.e.w2, "rsync -a build/ srv1:/etc/x", "plain path"),
+            (self.e.w2, "rsync -a build/ srv1:/etc/x", "not under an allowed path"),   # absolute: only listed ones
+            (self.e.w2, "rsync -a build/ srv1:/local/scratch/proj/x/../../y/", "plain path"),
+            (self.e.w2, "rsync -a build/ srv1://local/scratch/proj/deploy/x/", "plain path"),
+            (self.e.w2, "rsync -a build/ srv1:/local/scratch/proj/deployx/", "not under an allowed path"),
+            (self.e.w2, "rsync -a build/ srv1:local/scratch/proj/deploy/x/", "not under an allowed path"),
             (self.e.w2, "rsync -a build/ srv1:~/deploy/x", "plain path"),
             (self.e.w2, "rsync -a build/ srv3:deploy/x/", "not under an allowed path"),  # a host with no targets
             (self.e.w2, "rsync -a build/ srv2:deploy/x/", "enabled = false"),
@@ -776,6 +780,15 @@ class TestBridge(unittest.TestCase):
         calls = get(self.e.rsync_log).splitlines()
         self.assertEqual(len(calls), 3)
         self.assertTrue(calls[2].endswith(f" {os.path.realpath(build)}/app.py srv1.example:deploy/"), calls[2])
+        # 8 Dec (Tero 133301Z): an absolute target, listed in copy_targets (abacus-2's /local/scratch/…)
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "rsync -a build/app.py srv1:/local/scratch/proj/deploy/")
+        self.assertEqual(code, 0, err)
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "rsync -a build/ srv1:/local/scratch/proj/deploy/g/")
+        self.assertEqual(code, 0, err)
+        calls = get(self.e.rsync_log).splitlines()
+        self.assertEqual(len(calls), 5)
+        self.assertTrue(calls[3].endswith(" srv1.example:/local/scratch/proj/deploy/"), calls[3])
+        self.assertTrue(calls[4].endswith(" srv1.example:/local/scratch/proj/deploy/g/"), calls[4])
 
     def test_checkouts_under_build_are_not_workers(self):
         """6 Dec 15:01Z: from inside build/<project> (which has its own CLAUDE.md) the script spooled there, and the

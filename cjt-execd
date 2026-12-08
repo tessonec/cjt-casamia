@@ -276,7 +276,10 @@ FETCH_OPTS_KEPT = {"-q", "--quiet", "-v", "--verbose", "--dry-run", "--no-tags"}
 FETCH_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 COPY_LETTERS = set("avznchi")
 COPY_LONG = {"--dry-run", "--checksum", "--stats", "--itemize-changes", "--human-readable", "--verbose", "--compress"}
-COPY_DEST_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$")
+# A copy target: relative to the remote home, or absolute (8 Dec, abacus-2's /local/scratch/…: Tero 133301Z). Either
+# way it must lie under a path the config's copy_targets lists for that host, so an absolute one is only ever a
+# listed one. Never ~, . or ..
+COPY_DEST_RE = re.compile(r"^/?[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$")
 
 
 def whole_command(tokens, cmd, what):
@@ -377,7 +380,8 @@ def parse_copy(cmd):
     host, _, dest = pos[-1].partition(":")
     parts = dest.rstrip("/").split("/")
     if not COPY_DEST_RE.match(dest) or ".." in parts or "." in parts:
-        raise Refused("copy", f"target path {dest!r}: a plain path relative to the remote home (no /, ~, ..)")
+        raise Refused("copy", f"target path {dest!r}: a plain path, relative to the remote home or one of the "
+                              f"host's allowed absolute paths (no ~, . or ..)")
     return pos[:-1], host, dest, opts
 
 
@@ -755,9 +759,15 @@ class Bridge:
         # git fetch with the owner's keys: host -> workers allowed (a read or run grant on that host is needed too)
         self.git_fetch_hosts = {h: list(w) for h, w in c.get("git_fetch_hosts", {}).items()}
         # rsync to a server: the workers allowed, and per remote.toml host the path prefixes (relative to the
-        # remote home) it may copy into. Never --delete; the remote side is rsync itself, not the host's wrapper.
+        # remote home, or absolute) it may copy into. Never --delete; the remote side is rsync itself, not the
+        # host's wrapper.
         self.copy_workers = list(c.get("copy_workers", []))
         self.copy_targets = {h: [p.rstrip("/") + "/" for p in ps] for h, ps in c.get("copy_targets", {}).items()}
+        for h, ps in self.copy_targets.items():
+            for p in ps:
+                parts = p.rstrip("/").split("/")[1 if p.startswith("/") else 0:]
+                if not COPY_DEST_RE.match(p) or p == "/" or ".." in parts or "." in parts:
+                    raise ValueError(f"copy_targets.{h}: {p!r} is not a plain path (relative, or absolute; no ~ . ..)")
         self.rsync = expand(c.get("rsync", "/usr/bin/rsync"))
         self.key_dir = expand(c.get("key_dir", "~/.ssh"))   # a copy may not hold a hard link to a file here
         self.held_hosts = set(c.get("held_hosts", []))      # remote.toml names: every command there waits for an OK
