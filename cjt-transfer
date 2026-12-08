@@ -2,7 +2,9 @@
 # cjt-transfer: runs one named copy route on this machine (the receiving side), from its routes file.
 #
 #   cjt-transfer list                      the routes this machine may pull
-#   cjt-transfer pull ROUTE SOURCE [-n]    copy SOURCE of ROUTE here; -n: a dry run that only lists
+#   cjt-transfer pull ROUTE SOURCE [-n] [--only FOLDER]
+#                                          copy SOURCE of ROUTE here; -n: a dry run that only lists; --only: just
+#                                          that top folder of the source (into DEST/FOLDER/), e.g. a speed test
 #   cjt-transfer home ROUTE SOURCE         for a home-only source: is it on the home network now? (exit 0 yes, 75 no)
 #
 # Routes file: ~/.config/cjt-transfer/routes (or $CJT_TRANSFER_ROUTES), one entry per line, '#' comments:
@@ -65,11 +67,25 @@ home)
   if at_home "$addr" "$prefix"; then echo "home: $pong"; exit 0; fi
   echo "away: no direct pong from $addr via $prefix*"; exit $AWAY ;;
 pull)
-  [ $# -ge 3 ] && [ $# -le 4 ] || die "usage: cjt-transfer pull ROUTE SOURCE [-n]"
-  route=$2 source=$3 dry=
-  if [ $# -eq 4 ]; then [ "$4" = -n ] || die "the only option is -n (dry run)"; dry=-n; fi
+  [ $# -ge 3 ] || die "usage: cjt-transfer pull ROUTE SOURCE [-n] [--only FOLDER]"
+  route=$2 source=$3 dry= only=
+  shift 3
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -n) [ -z "$dry" ] || die "usage: -n once"; dry=-n ;;
+      --only) [ $# -ge 2 ] && [ -z "$only" ] || die "usage: cjt-transfer pull ROUTE SOURCE [-n] [--only FOLDER]"
+              only=$2; shift ;;
+      *) die "the only options are -n (dry run) and --only FOLDER" ;;
+    esac
+    shift
+  done
   printf '%s\n' "$route" | grep -Eq "$NAME_RE" || die "not a route name: $route"
   printf '%s\n' "$source" | grep -Eq "$NAME_RE" || die "not a source name: $source"
+  # --only: one top folder of the source's locked folder, into the same name under DEST (e.g. a speed test)
+  if [ -n "$only" ]; then
+    printf '%s\n' "$only" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' ||
+      die "--only takes one folder name (letters, digits, _ . -; no / and no leading . or -): $only"
+  fi
   line=$(entries pull | awk -v r="$route" -v s="$source" '$2 == r && $3 == s')
   [ -n "$line" ] || die "no route '$route' with source '$source' here (cjt-transfer list)"
   [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] || die "route '$route' source '$source' is in the routes file twice"
@@ -126,11 +142,13 @@ pull)
   pid=
   trap 'rm -f "$lock/pid"; rmdir "$lock"' EXIT
   trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; exit 130' INT TERM HUP
-  echo "START $(now) $route $source${dry:+ (dry run)}${prefix:+ (home only)}${bw:+ ($bw)}"
+  from=$remote: into=$dest/
+  if [ -n "$only" ]; then from=$remote:$only/ into=$dest/$only/; mkdir -p "$into" || die "cannot make $into"; fi
+  echo "START $(now) $route $source${only:+ (only $only)}${dry:+ (dry run)}${prefix:+ (home only)}${bw:+ ($bw)}"
   # shellcheck disable=SC2086
   rsync -a -v --partial $dry $bw $excl \
     -e "ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
-    "$remote:" "$dest/" &
+    "$from" "$into" &
   pid=$!
   left=
   if [ -n "$prefix" ]; then
@@ -155,6 +173,6 @@ pull)
   [ -n "$left" ] && exit $AWAY
   exit $code ;;
 *)
-  sed -n '2,6s/^# \{0,1\}//p' "$0" >&2
+  sed -n '2,8s/^# \{0,1\}//p' "$0" >&2
   exit 2 ;;
 esac

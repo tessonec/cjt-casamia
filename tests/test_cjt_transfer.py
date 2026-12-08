@@ -119,8 +119,15 @@ class Transfer(unittest.TestCase):
 
     def test_refusals(self):
         cases = [
-            (["pull", "photos", "mac", "--delete"], "only option is -n"),
-            (["pull", "photos", "mac", "-n", "x"], "usage"),
+            (["pull", "photos", "mac", "--delete"], "only options are -n"),
+            (["pull", "photos", "mac", "-n", "x"], "only options"),
+            (["pull", "photos", "mac", "-n", "-n"], "-n once"),
+            (["pull", "photos", "mac", "--only"], "usage"),
+            (["pull", "photos", "mac", "--only", "a", "--only", "b"], "usage"),
+            (["pull", "photos", "mac", "--only", "../x"], "one folder name"),
+            (["pull", "photos", "mac", "--only", "a/b"], "one folder name"),
+            (["pull", "photos", "mac", "--only", ".hidden"], "one folder name"),
+            (["pull", "photos", "mac", "--only", "-r"], "one folder name"),
             (["pull", "photos"], "usage"),
             (["pull", "Photos", "mac"], "not a route name"),
             (["pull", "photos", "../x"], "not a source name"),
@@ -210,6 +217,16 @@ class Transfer(unittest.TestCase):
         self.assertIn("END ", out)
         self.assertIn("--partial", self.sent())
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cache", "cjt-transfer", "archive-mac.lock")))
+
+    def test_only_one_folder(self):
+        code, out, err = self.run_it("pull", "photos", "mac", "--only", "_speedtest", "-n")
+        self.assertEqual(code, 0, err)
+        a = self.sent()
+        self.assertEqual(a[-2:], ["tessonec@100.64.0.1:_speedtest/",
+                                  os.path.join(self.home, "Transfer", "photos", "_speedtest") + "/"])
+        self.assertIn("-n", a)
+        self.assertIn("(only _speedtest)", out)
+        self.assertTrue(os.path.isdir(os.path.join(self.home, "Transfer", "photos", "_speedtest")))
 
     def test_limit(self):
         self.home_routes("limit archive mac 40000\n")
