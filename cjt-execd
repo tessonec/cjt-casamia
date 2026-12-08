@@ -880,6 +880,9 @@ class Bridge:
                 w = h.get("wrapper")
                 if w is not None and not (isinstance(w, list) and all(isinstance(x, str) for x in w)):
                     raise ValueError(f"hosts.{name}.wrapper must be a list of strings")
+                sh = h.get("shell")           # a host without bash (a NAS's BusyBox): its run commands use this shell
+                if sh is not None and not (isinstance(sh, str) and re.fullmatch(r"/?[A-Za-z0-9_./-]+", sh)):
+                    raise ValueError(f"hosts.{name}.shell must be a program name or path")
                 lim = h.get("limits") or {}
                 aliases = h.get("aliases") or []
                 if not (isinstance(aliases, list) and all(isinstance(x, str) for x in aliases)):
@@ -893,6 +896,7 @@ class Bridge:
                     "time_cap": parse_duration(lim["time_cap"]) if lim.get("time_cap") else None,
                     "concurrent": int(lim.get("concurrent") or 0),
                     "path": p,
+                    "shell": sh,
                 }
             for name, h in list(hosts.items()):           # every other name of a server finds the same section
                 for a in h["aliases"]:
@@ -988,7 +992,8 @@ class Bridge:
                     raise Refused("cwd", f"{cwd} is not a folder")
                 local_cwd = c
             return argv, local_cwd
-        inner = h["wrapper"] + (argv_read if mode == "read" else [self.remote_shell, "-c", cmd])
+        shell = h.get("shell") or self.remote_shell
+        inner = h["wrapper"] + (argv_read if mode == "read" else [shell, "-c", cmd])
         remote = shlex.join(inner)
         if cwd:
             remote = f"cd {shlex.quote(cwd)} && {remote}"

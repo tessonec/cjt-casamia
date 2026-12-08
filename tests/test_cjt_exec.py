@@ -181,6 +181,7 @@ class Env:
             [hosts.nas]
             ssh = "nas.example"
             path = "/opt/bin:/usr/bin:/bin"
+            shell = "/bin/sh"
             wrapper = ["{self.guard}", "--"]
             [[hold]]
             program = "tool"
@@ -563,6 +564,7 @@ class TestBridge(unittest.TestCase):
         sent = get(self.e.ssh_log).splitlines()
         self.assertIn("nas.example", sent)
         self.assertTrue(sent[-1].startswith("PATH=/opt/bin:/usr/bin:/bin; export PATH; "), sent[-1])
+        self.assertIn(" /bin/sh -c ", sent[-1])                              # 8 Dec: the host's own shell (no bash on ADM)
         self.assertIn("GUARD --", get(self.e.guard_log))
         with open(self.e.remote, "a") as f:                                   # the same name in both tables
             f.write('[hosts.nas]\nssh = "other.example"\nwrapper = ["x"]\n')
