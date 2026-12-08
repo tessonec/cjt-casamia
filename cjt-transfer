@@ -1,0 +1,77 @@
+#!/bin/sh
+# cjt-transfer: runs one named copy route on this machine (the receiving side), from its routes file.
+#
+#   cjt-transfer list                      the routes this machine may pull
+#   cjt-transfer pull ROUTE SOURCE [-n]    copy SOURCE of ROUTE here; -n: a dry run that only lists
+#
+# Routes file: ~/.config/cjt-transfer/routes (or $CJT_TRANSFER_ROUTES), one entry per line, '#' comments:
+#   pull    ROUTE SOURCE USER@ADDRESS KEYFILE DEST    a source to pull from, with this machine's key for it
+#   exclude ROUTE PATTERN                            an --exclude for every pull of ROUTE
+#
+# The other side locks each key to one folder (authorized_keys: from=<this address>, command="rrsync -ro <folder>"),
+# so the remote path is always that folder. Fixed flags, never --delete or anything else that removes files; the
+# destination is under ~/Transfer/ or ~/Archive/. Sums are checked afterwards by the route's owner, by script.
+# POSIX sh (BusyBox on the NAS boxes). No host names here: they live only in each machine's routes file.
+set -u
+ROUTES=${CJT_TRANSFER_ROUTES:-$HOME/.config/cjt-transfer/routes}
+NAME_RE='^[a-z][a-z0-9-]*$'
+
+die() { echo "cjt-transfer: $*" >&2; exit 2; }
+entries() {   # entries KIND: the routes file's lines of that kind, comments and blank lines dropped
+  sed -e 's/#.*//' "$ROUTES" | awk -v k="$1" '$1 == k'
+}
+case ${1:-} in list | pull)
+  [ -r "$ROUTES" ] || die "no routes file ($ROUTES): this machine has no copy routes" ;;
+esac
+
+case ${1:-} in
+list)
+  entries pull | awk '{ printf "%-10s %-16s from %s into %s\n", $2, $3, $4, $6 }'
+  exit 0 ;;
+pull)
+  [ $# -ge 3 ] && [ $# -le 4 ] || die "usage: cjt-transfer pull ROUTE SOURCE [-n]"
+  route=$2 source=$3 dry=
+  if [ $# -eq 4 ]; then [ "$4" = -n ] || die "the only option is -n (dry run)"; dry=-n; fi
+  printf '%s\n' "$route" | grep -Eq "$NAME_RE" || die "not a route name: $route"
+  printf '%s\n' "$source" | grep -Eq "$NAME_RE" || die "not a source name: $source"
+  line=$(entries pull | awk -v r="$route" -v s="$source" '$2 == r && $3 == s')
+  [ -n "$line" ] || die "no route '$route' with source '$source' here (cjt-transfer list)"
+  [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] || die "route '$route' source '$source' is in the routes file twice"
+  set -f
+  set -- $line
+  set +f
+  [ $# -eq 6 ] || die "route '$route' source '$source': a pull line has 6 fields"
+  remote=$4 key=$5 dest=$6
+  case $key in "~/"*) key=$HOME/${key#"~/"} ;; esac
+  case $dest in "~/"*) dest=$HOME/${dest#"~/"} ;; esac
+  case $remote in *@*) ;; *) die "route '$route': the source must be USER@ADDRESS" ;; esac
+  case $remote in *:* | *" "* | -*) die "route '$route': a plain USER@ADDRESS (the folder is the other side's lock)" ;; esac
+  case $dest in
+    "$HOME"/Transfer/?* | "$HOME"/Archive/?*) ;;
+    *) die "route '$route': the destination must be under ~/Transfer/ or ~/Archive/ ($dest)" ;;
+  esac
+  case /$dest/ in */../* | */./*) die "route '$route': no . or .. in the destination" ;; esac
+  [ -r "$key" ] || die "route '$route': no key file $key"
+  set -f
+  excl=
+  for p in $(entries exclude | awk -v r="$route" '$2 == r { print $3 }'); do
+    excl="$excl --exclude=$p"
+  done
+  mkdir -p "$dest" || die "cannot make $dest"
+  lock=$HOME/.cache/cjt-transfer/$route-$source.lock
+  mkdir -p "${lock%/*}"
+  mkdir "$lock" 2>/dev/null || die "route '$route' source '$source' is already running (lock $lock)"
+  trap 'rmdir "$lock"' EXIT
+  trap 'exit 130' INT TERM HUP
+  echo "START $(date -u +%Y-%m-%dT%H:%M:%SZ) $route $source${dry:+ (dry run)}"
+  # shellcheck disable=SC2086
+  rsync -a -v --partial $dry $excl \
+    -e "ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+    "$remote:" "$dest/"
+  code=$?
+  echo "END $code $(date -u +%Y-%m-%dT%H:%M:%SZ) $route $source"
+  exit $code ;;
+*)
+  sed -n '2,6s/^# \{0,1\}//p' "$0" >&2
+  exit 2 ;;
+esac
