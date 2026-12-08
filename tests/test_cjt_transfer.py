@@ -32,7 +32,10 @@ class Transfer(unittest.TestCase):
             "pull archive bad3 tessonec@100.64.0.2 ~/.ssh/archive-box ~/Archive/../.ssh\n"
             "pull archive nokey tessonec@100.64.0.2 ~/.ssh/none ~/Archive/y\n"
             "exclude photos *.LRF\n"
-            "exclude photos .DS_Store\n")
+            "exclude photos .DS_Store\n"
+            "exclude photos #recycle   # DSM's recycle bin: a pattern, not a comment\n"
+            "  # exclude photos commented-out\n"
+            "exclude photos\n")
 
     def write_routes(self, text):
         os.makedirs(os.path.join(self.home, ".config", "cjt-transfer"), exist_ok=True)
@@ -60,6 +63,9 @@ class Transfer(unittest.TestCase):
         self.assertEqual(a[:3], ["-a", "-v", "--partial"])
         self.assertIn("--exclude=*.LRF", a)                       # the pattern, not a file it matched
         self.assertIn("--exclude=.DS_Store", a)
+        self.assertIn("--exclude=#recycle", a)
+        self.assertNotIn("--exclude=commented-out", a)
+        self.assertNotIn("--exclude=", a)                         # an exclude line without a pattern adds nothing
         self.assertEqual(a[-2:], ["tessonec@100.64.0.1:", os.path.join(self.home, "Transfer", "photos") + "/"])
         e = a[a.index("-e") + 1]
         self.assertIn(f"-i {self.home}/.ssh/photos-box", e)

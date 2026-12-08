@@ -6,7 +6,7 @@
 #
 # Routes file: ~/.config/cjt-transfer/routes (or $CJT_TRANSFER_ROUTES), one entry per line, '#' comments:
 #   pull    ROUTE SOURCE USER@ADDRESS KEYFILE DEST    a source to pull from, with this machine's key for it
-#   exclude ROUTE PATTERN                            an --exclude for every pull of ROUTE
+#   exclude ROUTE PATTERN                            an --exclude for every pull of ROUTE (a pattern may start with #)
 #
 # The other side locks each key to one folder (authorized_keys: from=<this address>, command="rrsync -ro <folder>"),
 # so the remote path is always that folder. Fixed flags, never --delete or anything else that removes files; the
@@ -17,8 +17,8 @@ ROUTES=${CJT_TRANSFER_ROUTES:-$HOME/.config/cjt-transfer/routes}
 NAME_RE='^[a-z][a-z0-9-]*$'
 
 die() { echo "cjt-transfer: $*" >&2; exit 2; }
-entries() {   # entries KIND: the routes file's lines of that kind, comments and blank lines dropped
-  sed -e 's/#.*//' "$ROUTES" | awk -v k="$1" '$1 == k'
+entries() {   # entries KIND: the routes file's lines of that kind; a comment is a line starting with # or " # ..."
+  sed -e 's/^[[:space:]]*#.*//' -e 's/[[:space:]]#[[:space:]].*//' "$ROUTES" | awk -v k="$1" '$1 == k'
 }
 case ${1:-} in list | pull)
   [ -r "$ROUTES" ] || die "no routes file ($ROUTES): this machine has no copy routes" ;;
@@ -54,7 +54,7 @@ pull)
   [ -r "$key" ] || die "route '$route': no key file $key"
   set -f
   excl=
-  for p in $(entries exclude | awk -v r="$route" '$2 == r { print $3 }'); do
+  for p in $(entries exclude | awk -v r="$route" '$2 == r && $3 != "" { print $3 }'); do
     excl="$excl --exclude=$p"
   done
   mkdir -p "$dest" || die "cannot make $dest"
