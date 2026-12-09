@@ -70,7 +70,7 @@ elif op == "hosts":
 
 FAKE_SSH = """#!/bin/sh
 # fake ssh: -G prints a prepared config; else record the call, then run the remote command here
-[ "$1" = -G ] && exec cat "$FAKE_SSH_G/$2"
+if [ "$1" = -G ]; then for a; do last=$a; done; exec cat "$FAKE_SSH_G/$last"; fi
 printf '%s\\n' "$@" > "$FAKE_SSH_LOG"
 while [ "$1" != -- ]; do shift; done; shift
 exec /bin/sh -c "$1"
@@ -216,6 +216,7 @@ class Env:
             wrapper = ["{self.guard}", "--"]
             [hosts.nas]
             ssh = "nas.example"
+            ssh_options = ["HostName=100.64.0.9", "HostKeyAlias=nas.ts.example"]
             path = "/opt/bin:/usr/bin:/bin"
             shell = "/bin/sh"
             wrapper = ["{self.guard}", "--"]
@@ -610,8 +611,25 @@ class TestBridge(unittest.TestCase):
             json.dumps({"worker": "core", "host": "nas", "session": "core-" + rid, "start": "x"}))
         code, out, err = self.e.client(self.e.core, "job", rid)       # the fake host has no such log: tail fails
         self.assertNotEqual(code, 126, err)
-        sent = get(self.e.ssh_log).splitlines()[-1]
-        self.assertTrue(sent.startswith("PATH=/opt/bin:/usr/bin:/bin; export PATH; tmux has-session -t "), sent)
+        sent = get(self.e.ssh_log).splitlines()
+        self.assertTrue(sent[-1].startswith("PATH=/opt/bin:/usr/bin:/bin; export PATH; tmux has-session -t "), sent)
+        self.assertEqual(sent[sent.index("nas.example") - 4:sent.index("nas.example")],
+                         ["-o", "HostName=100.64.0.9", "-o", "HostKeyAlias=nas.ts.example"])   # the job read too
+        # 9 Dec (Tero 112247Z): a host's address and host-key name, so the UZH VPN's DNS cannot hide it
+        code, _, err = self.e.client(self.e.core, "-n", "nas", "true")
+        self.assertEqual(code, 0, err)
+        sent = get(self.e.ssh_log).splitlines()
+        self.assertEqual(sent[sent.index("nas.example") - 4:sent.index("nas.example") + 1],
+                         ["-o", "HostName=100.64.0.9", "-o", "HostKeyAlias=nas.ts.example", "nas.example"])
+        with open(self.e.config) as f:
+            good = f.read()
+        for bad in ('"ProxyCommand=sh -c x"', '"HostName=a b"', '"User=root"', '"-oHostName=x"'):
+            with self.subTest(option=bad):
+                put(self.e.config, good.replace('"HostKeyAlias=nas.ts.example"', bad))
+                code, _, err = self.e.client(self.e.core, "-n", "nas", "true")
+                self.assertEqual(code, 126, err)
+                self.assertIn("ssh_options", err)
+        put(self.e.config, good)
         with open(self.e.remote, "a") as f:                                   # the same name in both tables
             f.write('[hosts.nas]\nssh = "other.example"\nwrapper = ["x"]\n')
         code, _, err = self.e.client(self.e.core, "-n", "nas", "true")
