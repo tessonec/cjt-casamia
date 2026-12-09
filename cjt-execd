@@ -849,7 +849,8 @@ class Bridge:
         self.last_scan = 0.0
         self.last_clean = 0.0
         self.host_sems = {}
-        self.lan_cache = {}                      # host -> (monotonic time, at home?)
+        self.lan_cache = {}                      # host -> (monotonic time, at home?, why)
+        self.probe = threading.local()           # the last port test's error, per thread
         self.remote_cache = (None, None, None)   # (mtime, hosts, error)
 
     # ---- log
@@ -1011,7 +1012,8 @@ class Bridge:
         try:
             with socket.create_connection((ip, port), timeout=1.5):
                 return True
-        except OSError:
+        except OSError as e:          # kept for the log: "No route to host" from a background job can be macOS's
+            self.probe.error = e.strerror or type(e).__name__     # Local Network privacy, not the network
             return False
 
     def on_lan(self, h):
@@ -1024,9 +1026,19 @@ class Bridge:
             hit = self.lan_cache.get(h["name"])
         if hit and now - hit[0] < 60:
             return hit[1]
-        ok = self.source_address(ip).startswith(prefix) and self.port_open(ip, h.get("port", 22))
+        src = self.source_address(ip)
+        if not src.startswith(prefix):
+            ok, why = False, f"the Mac sends to {ip} from {src or 'no address'}"
+        else:
+            port = h.get("port", 22)
+            self.probe.error = ""
+            ok = self.port_open(ip, port)
+            why = f"from {src}; {ip}:{port} " + ("answers" if ok else f"does not answer ({self.probe.error or 'no answer'})")
         with self.lock:
-            self.lan_cache[h["name"]] = (now, ok)
+            changed = not hit or hit[1] != ok or hit[2] != why
+            self.lan_cache[h["name"]] = (now, ok, why)
+        if changed:                   # one log line per change, so the evening check can see why
+            self.log(now_iso(), None, h["name"], "route", "lan" if ok else "tailscale", why, "-", "-")
         return ok
 
     def ssh_opts(self, h):
