@@ -37,6 +37,7 @@ import os
 import re
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
@@ -848,6 +849,7 @@ class Bridge:
         self.last_scan = 0.0
         self.last_clean = 0.0
         self.host_sems = {}
+        self.lan_cache = {}                      # host -> (monotonic time, at home?)
         self.remote_cache = (None, None, None)   # (mtime, hosts, error)
 
     # ---- log
@@ -938,6 +940,16 @@ class Bridge:
                 so = h.get("ssh_options") or []
                 if not (isinstance(so, list) and all(isinstance(x, str) and SSH_OPTION_RE.match(x) for x in so)):
                     raise ValueError(f"hosts.{name}.ssh_options: only HostName=, HostKeyAlias= and Port=, plain values")
+                # 9 Dec (Claudio, Tero 132703Z): at home, the box's LAN address instead of Tailscale.
+                # lan = { prefix = "192.168.1.", hostname = "192.168.1.84" }
+                lan = h.get("lan")
+                if lan is not None:
+                    if not (isinstance(lan, dict) and set(lan) == {"prefix", "hostname"}
+                            and re.fullmatch(r"([0-9]{1,3}\.){1,3}", str(lan["prefix"]))
+                            and re.fullmatch(r"([0-9]{1,3}\.){3}[0-9]{1,3}", str(lan["hostname"]))
+                            and str(lan["hostname"]).startswith(lan["prefix"])):
+                        raise ValueError(f"hosts.{name}.lan: {{ prefix = \"192.168.1.\", hostname = <an address in it> }}")
+                    lan = (lan["prefix"], lan["hostname"])
                 lim = h.get("limits") or {}
                 aliases = h.get("aliases") or []
                 if not (isinstance(aliases, list) and all(isinstance(x, str) for x in aliases)):
@@ -947,6 +959,8 @@ class Bridge:
                     "aliases": aliases,
                     "ssh": h.get("ssh") or name,
                     "ssh_opts": [a for o in so for a in ("-o", o)],
+                    "lan": lan,
+                    "port": int(next((o.split("=", 1)[1] for o in so if o.startswith("Port=")), "22")),
                     "wrapper": w or [],
                     "enabled": h.get("enabled", True) is not False,
                     "time_cap": parse_duration(lim["time_cap"]) if lim.get("time_cap") else None,
@@ -982,6 +996,45 @@ class Bridge:
         if mode == "run" and not h["wrapper"]:
             raise Refused("host", f"{host} has no wrapper in remote.toml, so nothing runs there in run mode")
         return dict(h, local=False)
+
+    # ---- the way to a host: its home LAN address when the Mac is at home, else ssh_options (Tailscale)
+    def source_address(self, ip):
+        """The Mac's own address the kernel would send from to reach ip (a UDP connect sends nothing), or ""."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((ip, 9))
+                return s.getsockname()[0]
+        except OSError:
+            return ""
+
+    def port_open(self, ip, port):
+        try:
+            with socket.create_connection((ip, port), timeout=1.5):
+                return True
+        except OSError:
+            return False
+
+    def on_lan(self, h):
+        """At home for this host: the Mac sends to its LAN address from an address in the same prefix, and its ssh port
+        answers there. A foreign network with the same prefix fails the port test (or the host-key check, which stays
+        on), and Tailscale is used. Kept 60 s per host."""
+        prefix, ip = h["lan"]
+        now = time.monotonic()
+        with self.lock:
+            hit = self.lan_cache.get(h["name"])
+        if hit and now - hit[0] < 60:
+            return hit[1]
+        ok = self.source_address(ip).startswith(prefix) and self.port_open(ip, h.get("port", 22))
+        with self.lock:
+            self.lan_cache[h["name"]] = (now, ok)
+        return ok
+
+    def ssh_opts(self, h):
+        opts = list(h.get("ssh_opts") or [])
+        if h.get("lan") and self.on_lan(h):
+            pairs = [opts[i + 1] for i in range(0, len(opts), 2) if not opts[i + 1].startswith("HostName=")]
+            opts = ["-o", f"HostName={h['lan'][1]}"] + [a for o in pairs for a in ("-o", o)]
+        return opts
 
     def sem(self, host, n):
         with self.lock:
@@ -1063,7 +1116,8 @@ class Bridge:
             remote = shlex.join(["tmux", "new-session", "-d", "-s", session, script])
         if h.get("path"):             # the remote login shell finds bash, tmux and the wrapper there (e.g. a NAS's /opt/bin)
             remote = f"PATH={shlex.quote(h['path'])}; export PATH; {remote}"
-        return [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *h["ssh_opts"], h["ssh"], "--", remote], None
+        return [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *self.ssh_opts(h), h["ssh"], "--",
+                remote], None
 
     def execute(self, argv, cwd, stdin, timeout, out_path, err_path, local=False, no_git_env=False):
         env = dict(os.environ, PATH=self.local_path)
@@ -1373,7 +1427,7 @@ class Bridge:
                   f"tail -n 50 .cjt-exec/jobs/{s}.log")
         if h.get("path"):             # 8 Dec: DSM's tmux is in /usr/local/bin, off the plain ssh PATH ("ended" while running)
             remote = f"PATH={shlex.quote(h['path'])}; export PATH; {remote}"
-        argv = [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *h["ssh_opts"], h["ssh"], "--", remote]
+        argv = [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *self.ssh_opts(h), h["ssh"], "--", remote]
         out_path = os.path.join(self.log_dir, "out", rid + ".out")
         err_path = os.path.join(self.log_dir, "out", rid + ".err")
         code, status = self.execute(argv, None, b"", 60, out_path, err_path)
@@ -1715,7 +1769,7 @@ class Bridge:
             opts.append("--files-from=-")
         self.no_key_links(walk_roots)
         argv = [self.rsync, *opts, "-e", " ".join([self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-                                                   *h["ssh_opts"]]),
+                                                   *self.ssh_opts(h)]),
                 *srcs, f"{h['ssh']}:{dest}"]
         code, status, out, err = self.with_keys(sp, rid, argv, folder, cwd, parse_duration("30m"), stdin=stdin)
         self.answer(sp, rid, status, code, "" if code == 0 else "rsync failed", out=out, err=err)
@@ -1810,7 +1864,7 @@ class Bridge:
             return
         hs = self.host_info(pair["from"], "run")              # its wrapper: the copy runs under the guard
         ht = self.host_info(pair["to"], "read")
-        src_cfg, dst_cfg = self.ssh_config(hs["ssh"], hs["ssh_opts"]), self.ssh_config(ht["ssh"], ht["ssh_opts"])
+        src_cfg, dst_cfg = self.ssh_config(hs["ssh"], self.ssh_opts(hs)), self.ssh_config(ht["ssh"], self.ssh_opts(ht))
         src_keys, dst_keys = self.host_keys(src_cfg), self.host_keys(dst_cfg)
         order = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"]
         pin_type, pin_key = min(dst_keys, key=lambda k: order.index(k[0]))
@@ -1859,7 +1913,7 @@ class Bridge:
             if r.returncode != 0:
                 raise RuntimeError(f"the copy's own agent could not take the key ({one_line(r.stderr)})")
             argv = [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=60",
-                    "-o", f"ForwardAgent={sock}", *hs["ssh_opts"], hs["ssh"], "--", remote]
+                    "-o", f"ForwardAgent={sock}", *self.ssh_opts(hs), hs["ssh"], "--", remote]
             with self.sem(hs["name"], hs["concurrent"]):
                 code, status = self.execute(argv, None, b"", timeout, out_path, err_path)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as ex:

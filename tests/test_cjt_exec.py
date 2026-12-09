@@ -217,6 +217,7 @@ class Env:
             [hosts.nas]
             ssh = "nas.example"
             ssh_options = ["HostName=100.64.0.9", "HostKeyAlias=nas.ts.example"]
+            lan = {{ prefix = "198.51.100.", hostname = "198.51.100.7" }}
             path = "/opt/bin:/usr/bin:/bin"
             shell = "/bin/sh"
             wrapper = ["{self.guard}", "--"]
@@ -931,6 +932,43 @@ class TestBridge(unittest.TestCase):
         self.assertIn("could not take the key", err)
         self.assertFalse(os.path.exists(self.e.ssh_log))
         self.assertEqual(os.listdir(os.path.join(self.e.logs, "relay")), [])
+
+    def test_home_lan_instead_of_tailscale(self):
+        """9 Dec (Claudio, Tero 132703Z): at home the box's LAN address, else its Tailscale one; the host-key name is
+        the same either way, so one known_hosts entry serves both."""
+        b = X.Bridge(self.e.config)
+        self.assertFalse(b.port_open("192.0.2.1", 22))                  # TEST-NET: never answers
+        hosts, err = b.remote_hosts()
+        self.assertIsNone(err)
+        nas = hosts["nas"]
+        probes = []
+        b.port_open = lambda ip, port: probes.append((ip, port)) or True
+        b.source_address = lambda ip: "192.0.2.4"                       # away: another network
+        self.assertEqual(b.ssh_opts(nas), ["-o", "HostName=100.64.0.9", "-o", "HostKeyAlias=nas.ts.example"])
+        self.assertEqual(probes, [])                                    # no port test when the address says away
+        b.lan_cache.clear()
+        b.source_address = lambda ip: "198.51.100.13"                   # home
+        self.assertEqual(b.ssh_opts(nas), ["-o", "HostName=198.51.100.7", "-o", "HostKeyAlias=nas.ts.example"])
+        self.assertEqual(probes, [("198.51.100.7", 22)])
+        b.ssh_opts(nas)
+        self.assertEqual(len(probes), 1)                                # kept for 60 s
+        b.lan_cache.clear()
+        b.port_open = lambda ip, port: False                            # same prefix, but not our LAN
+        self.assertEqual(b.ssh_opts(nas), ["-o", "HostName=100.64.0.9", "-o", "HostKeyAlias=nas.ts.example"])
+        argv, _ = b.build(b.host_info("nas", "run"), "run", "true", None, None, self.e.w2)
+        self.assertEqual(argv[-4:-2], ["HostKeyAlias=nas.ts.example", "nas.example"])
+        self.assertEqual(b.ssh_opts(hosts["srv1"]), [])                 # hosts without lan: unchanged
+        with open(self.e.config) as f:
+            good = f.read()
+        for bad in ('{ prefix = "198.51.100.", hostname = "10.0.0.1" }', '{ prefix = "x", hostname = "198.51.100.7" }',
+                    '{ prefix = "198.51.100.", hostname = "198.51.100.7", port = 2 }'):
+            with self.subTest(lan=bad):
+                put(self.e.config, good.replace('{ prefix = "198.51.100.", hostname = "198.51.100.7" }', bad))
+                bb = X.Bridge(self.e.config)
+                bb.dry = True                                           # writes no log (no log folder here)
+                _, err = bb.remote_hosts()
+                self.assertIn("hosts.nas.lan", err or "")
+        put(self.e.config, good)
 
     def test_checkouts_under_build_are_not_workers(self):
         """6 Dec 15:01Z: from inside build/<project> (which has its own CLAUDE.md) the script spooled there, and the
