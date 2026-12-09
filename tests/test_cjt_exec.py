@@ -69,7 +69,8 @@ elif op == "hosts":
 """
 
 FAKE_SSH = """#!/bin/sh
-# fake ssh: record the call, then run the remote command here
+# fake ssh: -G prints a prepared config; else record the call, then run the remote command here
+[ "$1" = -G ] && exec cat "$FAKE_SSH_G/$2"
 printf '%s\\n' "$@" > "$FAKE_SSH_LOG"
 while [ "$1" != -- ]; do shift; done; shift
 exec /bin/sh -c "$1"
@@ -109,6 +110,7 @@ class Env:
                                              "acct": {"mac": "run", "git.example.org": "run"},
                                              "w2": {"mac": "run", "srv1": "run", "srv1.long": "run",
                                                     "srv2": "run", "srv3": "run", "srv4": "run", "git.example.org": "run",
+                                                    "box1": "run",
                                                     "code.example.com": "run"}}}))
         self._script("checker", FAKE_CHECKER.format(py=sys.executable))
         self._script("ssh", FAKE_SSH)
@@ -128,6 +130,25 @@ class Env:
         self.keys = os.path.join(r, "keys")                 # stands for ~/.ssh
         os.makedirs(self.keys)
         put(os.path.join(self.keys, "id_test.pem"), "KEY\n")
+        # relay copies: ssh -G answers, the Mac's known_hosts, and fakes of ssh-agent, ssh-add and ssh-keygen
+        self.ssh_g = os.path.join(r, "ssh-G")
+        os.makedirs(self.ssh_g)
+        known = os.path.join(self.keys, "known_hosts")
+        put(known, "box1.example ssh-ed25519 AAAAbox1key\n[srv1.real]:2222 ssh-rsa AAAAsrv1rsa\n"
+                   "[srv1.real]:2222 ssh-ed25519 AAAAsrv1key+/=\n")
+        put(os.path.join(self.ssh_g, "box1.example"),
+            f"user me\nhostname box1.example\nport 22\nuserknownhostsfile {known} {known}2\n")
+        put(os.path.join(self.ssh_g, "srv1.example"),
+            f"user bdlt\nhostname srv1.real\nport 2222\nuserknownhostsfile {known}\n")
+        self.agent_log = os.path.join(r, "agent.log")
+        self._script("ssh-agent", f'#!/bin/sh\n# fake ssh-agent -D -a SOCKET\necho "AGENT $*" >> "{self.agent_log}"\n'
+                                  f'touch "$3"\nexec sleep 60\n')
+        self._script("ssh-add", f'#!/bin/sh\n# fake ssh-add: record, with the host key file it is given\n'
+                                f'echo "ADD SOCK=$SSH_AUTH_SOCK $*" >> "{self.agent_log}"\n'
+                                f'prev=; for a; do [ "$prev" = -H ] && cat "$a" >> "{self.agent_log}"; prev=$a; done\n'
+                                f'[ -z "${{FAKE_SSH_ADD_FAIL:-}}" ] || {{ echo "Error loading key" >&2; exit 1; }}\n')
+        self._script("ssh-keygen", '#!/bin/sh\n# fake ssh-keygen -F NAME -f FILE\n'
+                                   'echo "# Host $2 found: line 1"\ngrep -F "$2 " "$4"\n')
         self.remote = os.path.join(r, "remote.toml")
         put(self.remote, textwrap.dedent(f"""\
             format = "bdlt-remote/1"
@@ -178,6 +199,21 @@ class Env:
             key_dir = "{self.keys}"
             held_hosts = ["srv4"]
             git_push_repos = {{ "core" = [{{ repo = "{self.shared}", url = "git@git.example.org:grp/shared.git", branches = ["main"] }}] }}
+            relay_workers = ["w2"]
+            ssh_agent = "{self.bin}/ssh-agent"
+            ssh_add = "{self.bin}/ssh-add"
+            ssh_add_options = ["--apple-use-keychain"]
+            ssh_keygen = "{self.bin}/ssh-keygen"
+            [[relay]]
+            from = "box1"
+            to = "srv1"
+            sources = ["/data/chains/"]
+            targets = ["/archive/box1"]
+            identity = "{self.keys}/id_test.pem"
+            [hosts.box1]
+            ssh = "box1.example"
+            path = "{self.bin}:/usr/bin:/bin"
+            wrapper = ["{self.guard}", "--"]
             [hosts.nas]
             ssh = "nas.example"
             path = "/opt/bin:/usr/bin:/bin"
@@ -194,6 +230,7 @@ class Env:
         self.ssh_log = os.path.join(r, "ssh.log")
         self.guard_log = os.path.join(r, "guard.log")
         os.environ["FAKE_SSH_LOG"] = self.ssh_log
+        os.environ["FAKE_SSH_G"] = self.ssh_g
         os.environ["FAKE_GUARD_LOG"] = self.guard_log
 
     def _script(self, name, text):
@@ -789,6 +826,93 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(len(calls), 5)
         self.assertTrue(calls[3].endswith(" srv1.example:/local/scratch/proj/deploy/"), calls[3])
         self.assertTrue(calls[4].endswith(" srv1.example:/local/scratch/proj/deploy/g/"), calls[4])
+
+    def test_relay_copy(self):
+        """9 Dec (Claudio's directive, Tero 101608Z): server to server with his key, in an agent of the copy's own
+        limited to this hop, forwarded alone; held every time; never --delete."""
+        os.environ["SSH_AUTH_SOCK"] = "/test/main-agent.sock"
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        cmd = "rsync -a --partial /data/chains/cardano/ srv1:/archive/box1/cardano/"
+        code, _, err = self.e.client(self.e.w2, "-n", "box1", cmd)
+        self.assertEqual(code, 76, err)                                         # held for the owner
+        self.assertIn("relay copy", err)
+        self.assertFalse(os.path.exists(self.e.agent_log))                    # nothing started yet
+        self.assertFalse(os.path.exists(self.e.ssh_log))
+        msgs = os.listdir(self.e.messages)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn(cmd, get(os.path.join(self.e.messages, msgs[0])))
+        rid = [n for n in os.listdir(os.path.join(self.e.w2, ".cjt-exec", "in")) if n.endswith(".pending")][0][:-8]
+        put(os.path.join(self.e.approvals, rid + ".ok"), "approver\n")
+        code, out, err = self.e.client(self.e.w2, "wait", rid)
+        self.assertEqual(code, 0, err)
+        agent = get(self.e.agent_log).splitlines()
+        sock = agent[0].split()[-1]
+        self.assertEqual(agent[0], f"AGENT -D -a {sock}")
+        self.assertTrue(sock.startswith(os.path.join(self.e.logs, "relay") + "/"), sock)
+        hk = agent[1].split(" -H ")[1].split()[0]
+        self.assertEqual(agent[1], f"ADD SOCK={sock} --apple-use-keychain -q -t 7500 -H {hk} -h cjt-relay-source "
+                                   f"-h cjt-relay-source>bdlt@cjt-relay-target {self.e.keys}/id_test.pem")
+        self.assertEqual(agent[2:], ["cjt-relay-source ssh-ed25519 AAAAbox1key",
+                                     "cjt-relay-target ssh-rsa AAAAsrv1rsa", "cjt-relay-target ssh-ed25519 AAAAsrv1key+/="])
+        ssh = get(self.e.ssh_log).splitlines()
+        self.assertIn(f"ForwardAgent={sock}", ssh)                         # only the copy's agent is forwarded
+        self.assertEqual(ssh[ssh.index("--") - 1], "box1.example")
+        call = get(self.e.rsync_log).splitlines()[-1]
+        self.assertTrue(call.startswith("AGENT=/test/main-agent.sock -a --partial -e ssh -F /dev/null "), call)
+        for part in ("-o IdentityFile=/dev/null/none", "-o StrictHostKeyChecking=yes",
+                     "-o UserKnownHostsFile=/dev/null", "-o HostKeyAlias=cjt-relay-target",
+                     "-o HostKeyAlgorithms=ssh-ed25519",
+                     '-o "KnownHostsCommand=/bin/echo cjt-relay-target ssh-ed25519 AAAAsrv1key+/="',
+                     " -p 2222 -l bdlt /data/chains/cardano/ srv1.real:/archive/box1/cardano/"):
+            self.assertIn(part, call)
+        self.assertNotIn("--delete", call)
+        self.assertIn("GUARD --", get(self.e.guard_log))
+        self.assertEqual(os.listdir(os.path.join(self.e.logs, "relay")), [])    # the agent and its files are gone
+        self.assertTrue(any("\trelay\trelay box1 -> srv1:/archive/box1/cardano/\tAPPROVED approver; 0\t" in l
+                            for l in self.e.log_lines()))
+        os.makedirs(os.path.join(self.e.w2, "again"))
+        self.e.bridge_once()                                                  # approved once only
+        self.assertEqual(len(get(self.e.rsync_log).splitlines()), 1)
+        # refusals: nothing is held, nothing starts
+        cases = [
+            (self.e.w2, "rsync -a --delete /data/chains/x/ srv1:/archive/box1/x/", "--delete"),
+            (self.e.w2, "rsync -a -e ssh /data/chains/x/ srv1:/archive/box1/x/", "-e"),
+            (self.e.w2, "rsync -a /etc/ srv1:/archive/box1/x/", "not under an allowed source"),
+            (self.e.w2, "rsync -a /data/chains/ srv1:/archive/box1/x/", "not under an allowed source"),
+            (self.e.w2, "rsync -a /data/chains/../../etc/ srv1:/archive/box1/x/", "plain absolute"),
+            (self.e.w2, "rsync -a data/chains/x/ srv1:/archive/box1/x/", "plain absolute"),
+            (self.e.w2, "rsync -a /data/chains/x/ srv1:/archive/box1/", "not under an allowed target"),
+            (self.e.w2, "rsync -a /data/chains/x/ srv1:/archive/other/", "not under an allowed target"),
+            (self.e.w2, "rsync -a /data/chains/x/ srv1:archive/box1/x/", "not under an allowed target"),
+            (self.e.w2, "rsync -a /data/chains/x/ srv1.long:/archive/box1/../../x/", "plain path"),
+            (self.e.w2, "rsync -a --files-from=l /data/chains/x/ srv1:/archive/box1/x/", "--files-from"),
+            (self.e.acct, "rsync -a /data/chains/x/ srv1:/archive/box1/x/", "may not ask for relay copies"),
+        ]
+        for folder, command, reason in cases:
+            with self.subTest(command=command):
+                code, _, err = self.e.client(folder, "-n", "box1", command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        self.assertEqual(len(os.listdir(self.e.messages)), 1, "a refused relay copy was held")
+        # an rsync to a host that is not paired with this one goes the ordinary way: held as a push
+        code, _, err = self.e.client(self.e.w2, "-n", "box1", "rsync -a /data/chains/x/ srv3:/archive/box1/x/")
+        self.assertEqual(code, 76, err)
+        self.assertIn("push", err)
+        # the key does not load: an error, no ssh, and the agent is gone
+        os.environ["FAKE_SSH_ADD_FAIL"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_SSH_ADD_FAIL", None)
+        os.unlink(self.e.ssh_log)
+        inbox = os.path.join(self.e.w2, ".cjt-exec", "in")
+        before = set(os.listdir(inbox))
+        code, _, err = self.e.client(self.e.w2, "-n", "box1", cmd)
+        self.assertEqual(code, 76, err)
+        rid = [n for n in set(os.listdir(inbox)) - before if n.endswith(".pending")][0][:-8]
+        put(os.path.join(self.e.approvals, rid + ".ok"), "approver\n")
+        code, _, err = self.e.client(self.e.w2, "wait", rid)
+        self.assertEqual(code, 125, err)
+        self.assertIn("could not take the key", err)
+        self.assertFalse(os.path.exists(self.e.ssh_log))
+        self.assertEqual(os.listdir(os.path.join(self.e.logs, "relay")), [])
 
     def test_checkouts_under_build_are_not_workers(self):
         """6 Dec 15:01Z: from inside build/<project> (which has its own CLAUDE.md) the script spooled there, and the
