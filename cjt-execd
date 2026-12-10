@@ -29,6 +29,7 @@ if sys.version_info < (3, 11):
 import argparse
 import concurrent.futures
 import datetime as dt
+import errno
 import faulthandler
 import glob
 import hashlib
@@ -740,6 +741,15 @@ def expand(p):
     return hits[0] if hits else p
 
 
+def python_app():
+    """The app macOS judges for this interpreter: a framework build hands over to its Resources/Python.app."""
+    exe = os.path.realpath(sys.executable)
+    m = re.match(r"(.*/Python3?\.framework/Versions/[^/]+)/", exe)
+    if m and os.path.isdir(m.group(1) + "/Resources/Python.app"):
+        return m.group(1) + "/Resources/Python.app"
+    return exe
+
+
 def now_iso():
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1014,6 +1024,7 @@ class Bridge:
                 return True
         except OSError as e:          # kept for the log: "No route to host" from a background job can be macOS's
             self.probe.error = e.strerror or type(e).__name__     # Local Network privacy, not the network
+            self.probe.errno = e.errno
             return False
 
     def on_lan(self, h):
@@ -1031,9 +1042,13 @@ class Bridge:
             ok, why = False, f"the Mac sends to {ip} from {src or 'no address'}"
         else:
             port = h.get("port", 22)
-            self.probe.error = ""
+            self.probe.error, self.probe.errno = "", None
             ok = self.port_open(ip, port)
             why = f"from {src}; {ip}:{port} " + ("answers" if ok else f"does not answer ({self.probe.error or 'no answer'})")
+            if not ok and self.probe.errno == errno.EHOSTUNREACH and sys.platform == "darwin":
+                # 10 Dec: refused at once from a LAN address = macOS Local Network privacy. A launchd job is never asked,
+                # and each Homebrew Python build is a separate app to macOS (ad-hoc signed), so a brew upgrade repeats it
+                why += f"; if Terminal reaches it, macOS Local Network has not allowed {python_app()}: open it once"
         with self.lock:
             changed = not hit or hit[1] != ok or hit[2] != why
             self.lan_cache[h["name"]] = (now, ok, why)
