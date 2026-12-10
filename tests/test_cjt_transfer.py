@@ -38,6 +38,13 @@ class Transfer(unittest.TestCase):
                     '  *)      echo "timeout" >&2; exit 1 ;;\n'
                     'esac\n')
         os.chmod(self.tailscale, 0o755)
+        # a fake ssh for the local-address test (10 Dec): records its arguments, exits FAKE_SSH_CODE (1 = rrsync refused
+        # the login without a command, so the address answered and took the key; 255 = no answer or key refused)
+        self.ssh_args = os.path.join(self.root, "ssh.args")
+        self.ssh = os.path.join(self.bin, "fake-ssh")
+        with open(self.ssh, "w") as f:
+            f.write(f'#!/bin/sh\nfor a; do printf "%s\\n" "$a"; done > "{self.ssh_args}"\nexit "${{FAKE_SSH_CODE:-1}}"\n')
+        os.chmod(self.ssh, 0o755)
         self.set_where("home")
         for k in ("photos-box", "archive-box"):
             open(os.path.join(self.home, ".ssh", k), "w").close()
@@ -67,7 +74,8 @@ class Transfer(unittest.TestCase):
             os.remove(self.pings)
 
     def run_it(self, *args, code=None, **extra):
-        env = {"HOME": self.home, "PATH": f"{self.bin}:/usr/bin:/bin", "CJT_TRANSFER_TAILSCALE": self.tailscale}
+        env = {"HOME": self.home, "PATH": f"{self.bin}:/usr/bin:/bin", "CJT_TRANSFER_TAILSCALE": self.tailscale,
+               "CJT_TRANSFER_SSH": self.ssh}
         if code is not None:
             env["FAKE_RSYNC_CODE"] = str(code)
         env.update({k: str(v) for k, v in extra.items()})
@@ -292,6 +300,44 @@ class Transfer(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("already running", err)
         self.assertTrue(os.path.isdir(lock))
+
+    def test_local_address_first_then_tailscale(self):
+        """Claudio, 10 Dec: at home the local address; Tailscale only when it does not answer or refuses the key."""
+        self.home_routes("lan archive mac 10.0.0.23\n")
+        code, out, err = self.run_it("pull", "archive", "mac")             # the local address lets the key in
+        self.assertEqual(code, 0, err)
+        with open(self.ssh_args) as f:
+            probe = f.read().splitlines()
+        self.assertEqual(probe[-1], "tessonec@10.0.0.23")
+        self.assertIn("HostKeyAlias=100.64.0.1", probe)                    # the same known_hosts entry
+        self.assertIn("-n", probe)
+        a = self.sent()
+        self.assertEqual(a[-2], "tessonec@10.0.0.23:")
+        self.assertIn("-o HostKeyAlias=100.64.0.1", a[a.index("-e") + 1])
+        self.assertIn("(local 10.0.0.23)", out)
+        with open(self.pings) as f:
+            self.assertTrue(all("100.64.0.1" in p for p in f.read().splitlines()))  # the home check stays on Tailscale
+        code, out, err = self.run_it("pull", "archive", "mac", FAKE_SSH_CODE=255)   # no answer, or from= refuses it
+        self.assertEqual(code, 0, err)
+        a = self.sent()
+        self.assertEqual(a[-2], "tessonec@100.64.0.1:")
+        self.assertNotIn("HostKeyAlias", a[a.index("-e") + 1])
+        self.assertIn("(Tailscale 100.64.0.1: 10.0.0.23 did not let the key in or did not answer)", out)
+        code, out, _ = self.run_it("list")
+        self.assertEqual(code, 0)
+        self.assertIn("local 10.0.0.23 first", out)
+        os.remove(self.ssh_args)
+        self.write_routes("pull photos mac tessonec@100.64.0.1 ~/.ssh/photos-box ~/Transfer/photos\n")
+        code, _, err = self.run_it("pull", "photos", "mac")                # no lan line: no test login at all
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(self.ssh_args))
+        for bad in ("lan photos mac 10.0.0\n", "lan photos mac host.lan\n",
+                    "lan photos mac 10.0.0.1\nlan photos mac 10.0.0.2\n"):
+            with self.subTest(lan=bad):
+                self.write_routes("pull photos mac tessonec@100.64.0.1 ~/.ssh/photos-box ~/Transfer/photos\n" + bad)
+                code, _, err = self.run_it("pull", "photos", "mac")
+                self.assertEqual(code, 2, err)
+                self.assertFalse(os.path.exists(self.ssh_args), "the test login ran")
 
     def test_a_route_twice_is_refused(self):
         self.write_routes("pull photos mac tessonec@100.64.0.1 ~/.ssh/photos-box ~/Transfer/photos\n" * 2)

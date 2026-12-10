@@ -16,6 +16,11 @@
 #                                                    before the start and every 5 min during it; away: exit 75, and a
 #                                                    running copy stops (--partial keeps the part; the next run resumes)
 #   limit   ROUTE SOURCE KBPS                        rsync --bwlimit=KBPS (KiB/s) for that source
+#   lan     ROUTE SOURCE ADDRESS                     the source's local address, tried first: one ssh login with the
+#                                                    route's key (5 s). If it does not answer or does not let the key in
+#                                                    (exit 255), the pull uses USER@ADDRESS of the pull line (Tailscale).
+#                                                    The host key is checked under that address (HostKeyAlias), so the
+#                                                    known_hosts entry is the same either way.
 #
 # The other side locks each key to one folder (authorized_keys: from=<this address>, command="rrsync -ro <folder>"),
 # so the remote path is always that folder. Fixed flags, never --delete or anything else that removes files; the
@@ -27,6 +32,7 @@ NAME_RE='^[a-z][a-z0-9-]*$'
 
 AWAY=75                                     # EX_TEMPFAIL: not at home now, try again later
 TAILSCALE=${CJT_TRANSFER_TAILSCALE:-tailscale}
+SSH=${CJT_TRANSFER_SSH:-ssh}                # the local-address test only; rsync starts its own ssh
 CHECK_EVERY=${CJT_TRANSFER_CHECK_EVERY:-300}  # seconds between home checks during a home-only copy
 
 die() { echo "cjt-transfer: $*" >&2; exit 2; }
@@ -55,6 +61,7 @@ list)
   entries pull | awk '{ printf "%-10s %-16s from %s into %s\n", $2, $3, $4, $6 }'
   entries home | awk '{ printf "%-10s %-16s home only (%s*)\n", $2, $3, $4 }'
   entries limit | awk '{ printf "%-10s %-16s at most %s KiB/s\n", $2, $3, $4 }'
+  entries lan | awk '{ printf "%-10s %-16s local %s first\n", $2, $3, $4 }'
   exit 0 ;;
 home)
   [ $# -eq 3 ] || die "usage: cjt-transfer home ROUTE SOURCE"
@@ -115,6 +122,12 @@ pull)
     printf '%s\n' "$bw" | grep -Eq '^[1-9][0-9]*$' || die "route '$route' source '$source': a limit is KiB/s, a number"
     bw=--bwlimit=$bw
   fi
+  lan=$(source_value lan "$route" "$source") || exit 2
+  if [ -n "$lan" ]; then
+    printf '%s\n' "$lan" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' ||
+      die "route '$route' source '$source': a lan address is four numbers with dots (e.g. 10.0.0.7)"
+  fi
+  ts=${remote#*@}                           # the pull line's address: the home check and the host-key name
   set -f
   excl=
   for p in $(entries exclude | awk -v r="$route" '$2 == r && $3 != "" { print $3 }'); do
@@ -123,9 +136,23 @@ pull)
   for p in $(entries skip | awk -v r="$route" -v s="$source" '$2 == r && $3 == s && $4 != "" { print $4 }'); do
     excl="$excl --exclude=$p"
   done
-  if [ -n "$prefix" ] && ! at_home "${remote#*@}" "$prefix"; then
+  if [ -n "$prefix" ] && ! at_home "$ts" "$prefix"; then
     echo "AWAY $(now) $route $source: not on the home network (no direct pong via $prefix*), not started"
     exit $AWAY
+  fi
+  sshe="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+  via=
+  if [ -n "$lan" ]; then
+    # Claudio, 10 Dec: at home the local address, Tailscale only when that fails. The other side's forced command
+    # (rrsync) refuses a login without a command with its own exit code; 255 is ssh's own: no answer, or key refused
+    # (its from= lock does not list this box's local address yet)
+    "$SSH" -n -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+      -o ConnectTimeout=5 -o HostKeyAlias="$ts" "${remote%@*}@$lan" >/dev/null 2>&1
+    if [ $? -ne 255 ]; then
+      remote=${remote%@*}@$lan sshe="$sshe -o HostKeyAlias=$ts" via=" (local $lan)"
+    else
+      via=" (Tailscale $ts: $lan did not let the key in or did not answer)"
+    fi
   fi
   mkdir -p "$dest" || die "cannot make $dest"
   # The lock holds the runner's PID. A lock whose PID is gone (the box rebooted mid-copy) is taken over, so a
@@ -148,11 +175,9 @@ pull)
   trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; exit 130' INT TERM HUP
   from=$remote: into=$dest/
   if [ -n "$only" ]; then from=$remote:$only/ into=$dest/$only/; mkdir -p "$into" || die "cannot make $into"; fi
-  echo "START $(now) $route $source${only:+ (only $only)}${dry:+ (dry run)}${prefix:+ (home only)}${bw:+ ($bw)}"
+  echo "START $(now) $route $source${only:+ (only $only)}${dry:+ (dry run)}${prefix:+ (home only)}${bw:+ ($bw)}$via"
   # shellcheck disable=SC2086
-  rsync -a -v --partial $dry $bw $excl \
-    -e "ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
-    "$from" "$into" &
+  rsync -a -v --partial $dry $bw $excl -e "$sshe" "$from" "$into" &
   pid=$!
   left=
   if [ -n "$prefix" ]; then
@@ -162,7 +187,7 @@ pull)
       [ "$waited" -ge "$CHECK_EVERY" ] || continue
       waited=0
       kill -0 "$pid" 2>/dev/null || break
-      if ! at_home "${remote#*@}" "$prefix"; then
+      if ! at_home "$ts" "$prefix"; then
         left=1
         echo "AWAY $(now) $route $source: left the home network, stopping (the next run resumes)"
         kill "$pid" 2>/dev/null
