@@ -865,6 +865,11 @@ class Bridge:
         self.host_sems = {}
         self.lan_cache = {}                      # host -> (monotonic time, at home?, why)
         self.probe = threading.local()           # the last port test's error, per thread
+        # 10 Dec: on macOS the LAN test is Apple's nc, not this Python's socket. macOS Local Network refuses the launchd
+        # job's own (ad-hoc signed) Python; whether it refuses an Apple binary the job starts shows in the route line
+        self.lan_probe = c.get("lan_probe", "/usr/bin/nc" if sys.platform == "darwin" else "")
+        if self.lan_probe and not os.path.isfile(self.lan_probe):
+            self.lan_probe = ""
         self.remote_cache = (None, None, None)   # (mtime, hosts, error)
 
     # ---- log
@@ -1023,6 +1028,19 @@ class Bridge:
             return ""
 
     def port_open(self, ip, port):
+        if self.lan_probe:            # Apple's nc: -z only tests the port, -G 2 gives up after 2 s
+            try:
+                r = subprocess.run([self.lan_probe, "-z", "-G", "2", ip, str(port)], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                self.probe.error, self.probe.errno = f"{os.path.basename(self.lan_probe)}: {type(e).__name__}", None
+                return False
+            if r.returncode == 0:
+                return True
+            lines = (r.stderr or "").strip().splitlines()
+            self.probe.error = lines[-1][-120:] if lines else f"exit {r.returncode}"
+            self.probe.errno = errno.EHOSTUNREACH if "No route to host" in self.probe.error else None
+            return False
         try:
             with socket.create_connection((ip, port), timeout=1.5):
                 return True
@@ -1049,10 +1067,11 @@ class Bridge:
             self.probe.error, self.probe.errno = "", None
             ok = self.port_open(ip, port)
             why = f"from {src}; {ip}:{port} " + ("answers" if ok else f"does not answer ({self.probe.error or 'no answer'})")
+            why += f" [{os.path.basename(self.lan_probe) if self.lan_probe else 'python'}]"   # which test spoke
             if not ok and self.probe.errno == errno.EHOSTUNREACH and sys.platform == "darwin":
                 # 10 Dec: refused at once from a LAN address = macOS Local Network privacy. A launchd job is never asked,
                 # and each Homebrew Python build is a separate app to macOS (ad-hoc signed), so a brew upgrade repeats it
-                why += f"; if Terminal reaches it, macOS Local Network refuses {running_binary()}"
+                why += f"; if Terminal reaches it, macOS Local Network refuses this job ({running_binary()})"
         with self.lock:
             changed = not hit or hit[1] != ok or hit[2] != why
             self.lan_cache[h["name"]] = (now, ok, why)

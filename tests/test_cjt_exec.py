@@ -965,13 +965,16 @@ class TestBridge(unittest.TestCase):
         b.port_open = refused
         self.assertEqual(b.ssh_opts(nas), ["-o", "HostName=100.64.0.9", "-o", "HostKeyAlias=nas.ts.example"])
         routes = [l.split("\t")[3:7] for l in self.e.log_lines() if "\troute\t" in l]   # one line per change
-        hint = (f"; if Terminal reaches it, macOS Local Network refuses {X.running_binary()}"
+        via = f" [{os.path.basename(b.lan_probe) if b.lan_probe else 'python'}]"   # nc on macOS (10 Dec)
+        self.assertEqual(b.lan_probe, "/usr/bin/nc" if sys.platform == "darwin" else "")
+        hint = (f"; if Terminal reaches it, macOS Local Network refuses this job ({X.running_binary()})"
                 if sys.platform == "darwin" else "")
         self.assertEqual(routes, [
             ["nas", "route", "tailscale", "the Mac sends to 198.51.100.7 from 192.0.2.4"],
-            ["nas", "route", "lan", "from 198.51.100.13; 198.51.100.7:22 answers"],
-            ["nas", "route", "tailscale", "from 198.51.100.13; 198.51.100.7:22 does not answer (no answer)"],
-            ["nas", "route", "tailscale", "from 198.51.100.13; 198.51.100.7:22 does not answer (No route to host)" + hint]])
+            ["nas", "route", "lan", "from 198.51.100.13; 198.51.100.7:22 answers" + via],
+            ["nas", "route", "tailscale", "from 198.51.100.13; 198.51.100.7:22 does not answer (no answer)" + via],
+            ["nas", "route", "tailscale",
+             "from 198.51.100.13; 198.51.100.7:22 does not answer (No route to host)" + via + hint]])
         self.assertTrue(os.path.isfile(X.running_binary()))
         argv, _ = b.build(b.host_info("nas", "run"), "run", "true", None, None, self.e.w2)
         self.assertEqual(argv[-4:-2], ["HostKeyAlias=nas.ts.example", "nas.example"])
