@@ -1028,9 +1028,9 @@ class Bridge:
             return ""
 
     def port_open(self, ip, port):
-        if self.lan_probe:            # Apple's nc: -z only tests the port, -G 2 gives up after 2 s
+        if self.lan_probe:            # Apple's nc: -z only tests the port, -v says why it failed, -G 2 gives up after 2 s
             try:
-                r = subprocess.run([self.lan_probe, "-z", "-G", "2", ip, str(port)], stdin=subprocess.DEVNULL,
+                r = subprocess.run([self.lan_probe, "-z", "-v", "-G", "2", ip, str(port)], stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=5)
             except (OSError, subprocess.TimeoutExpired) as e:
                 self.probe.error, self.probe.errno = f"{os.path.basename(self.lan_probe)}: {type(e).__name__}", None
