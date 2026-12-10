@@ -741,13 +741,17 @@ def expand(p):
     return hits[0] if hits else p
 
 
-def python_app():
-    """The app macOS judges for this interpreter: a framework build hands over to its Resources/Python.app."""
-    exe = os.path.realpath(sys.executable)
-    m = re.match(r"(.*/Python3?\.framework/Versions/[^/]+)/", exe)
-    if m and os.path.isdir(m.group(1) + "/Resources/Python.app"):
-        return m.group(1) + "/Resources/Python.app"
-    return exe
+def running_binary():
+    """The binary this process really runs, which is what macOS judges. sys.executable can name another one: Homebrew's
+    Python.app/Contents/MacOS/Python reports bin/python3.x, and each has its own ad-hoc identity (10 Dec)."""
+    try:
+        import ctypes
+        buf, n = ctypes.create_string_buffer(4096), ctypes.c_uint32(4096)
+        if ctypes.CDLL(None)._NSGetExecutablePath(buf, ctypes.byref(n)) == 0:
+            return os.path.realpath(buf.value.decode())
+    except (OSError, AttributeError, ValueError):
+        pass
+    return os.path.realpath(sys.executable)
 
 
 def now_iso():
@@ -1048,7 +1052,7 @@ class Bridge:
             if not ok and self.probe.errno == errno.EHOSTUNREACH and sys.platform == "darwin":
                 # 10 Dec: refused at once from a LAN address = macOS Local Network privacy. A launchd job is never asked,
                 # and each Homebrew Python build is a separate app to macOS (ad-hoc signed), so a brew upgrade repeats it
-                why += f"; if Terminal reaches it, macOS Local Network has not allowed {python_app()}: open it once"
+                why += f"; if Terminal reaches it, macOS Local Network refuses {running_binary()}"
         with self.lock:
             changed = not hit or hit[1] != ok or hit[2] != why
             self.lan_cache[h["name"]] = (now, ok, why)

@@ -965,15 +965,14 @@ class TestBridge(unittest.TestCase):
         b.port_open = refused
         self.assertEqual(b.ssh_opts(nas), ["-o", "HostName=100.64.0.9", "-o", "HostKeyAlias=nas.ts.example"])
         routes = [l.split("\t")[3:7] for l in self.e.log_lines() if "\troute\t" in l]   # one line per change
-        hint = (f"; if Terminal reaches it, macOS Local Network has not allowed {X.python_app()}: open it once"
+        hint = (f"; if Terminal reaches it, macOS Local Network refuses {X.running_binary()}"
                 if sys.platform == "darwin" else "")
         self.assertEqual(routes, [
             ["nas", "route", "tailscale", "the Mac sends to 198.51.100.7 from 192.0.2.4"],
             ["nas", "route", "lan", "from 198.51.100.13; 198.51.100.7:22 answers"],
             ["nas", "route", "tailscale", "from 198.51.100.13; 198.51.100.7:22 does not answer (no answer)"],
             ["nas", "route", "tailscale", "from 198.51.100.13; 198.51.100.7:22 does not answer (No route to host)" + hint]])
-        if sys.platform == "darwin" and "Python.framework" in os.path.realpath(sys.executable):
-            self.assertTrue(X.python_app().endswith("/Resources/Python.app"))
+        self.assertTrue(os.path.isfile(X.running_binary()))
         argv, _ = b.build(b.host_info("nas", "run"), "run", "true", None, None, self.e.w2)
         self.assertEqual(argv[-4:-2], ["HostKeyAlias=nas.ts.example", "nas.example"])
         self.assertEqual(b.ssh_opts(hosts["srv1"]), [])                 # hosts without lan: unchanged
