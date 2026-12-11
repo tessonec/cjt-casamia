@@ -285,6 +285,9 @@ COPY_LONG = {"--dry-run", "--checksum", "--stats", "--itemize-changes", "--human
 # way it must lie under a path the config's copy_targets lists for that host, so an absolute one is only ever a
 # listed one. Never ~, . or ..
 COPY_DEST_RE = re.compile(r"^/?[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$")
+# what a doc_targets path takes (11 Dec): text and examples to read beside a shared thing; .py for examples (Tero
+# 20261211T111614Z: "README.md and example.py"), never wheels, archives or binaries
+DOC_SUFFIXES = (".md", ".txt", ".rst", ".pdf", ".html", ".py", ".ipynb")
 
 
 def plain_abs(p):
@@ -796,11 +799,16 @@ class Bridge:
         # host's wrapper.
         self.copy_workers = list(c.get("copy_workers", []))
         self.copy_targets = {h: [p.rstrip("/") + "/" for p in ps] for h, ps in c.get("copy_targets", {}).items()}
-        for h, ps in self.copy_targets.items():
-            for p in ps:
-                parts = p.rstrip("/").split("/")[1 if p.startswith("/") else 0:]
-                if not COPY_DEST_RE.match(p) or p == "/" or ".." in parts or "." in parts:
-                    raise ValueError(f"copy_targets.{h}: {p!r} is not a plain path (relative, or absolute; no ~ . ..)")
+        # Documentation targets (owner, 11 Dec 2026, "documentation is possible to be added"): a shared folder on a
+        # host takes documentation beside what is shared there (README.md, example.py ...): single files with a
+        # DOC_SUFFIXES suffix only, so no program, wheel or archive can be placed where others install from
+        self.doc_targets = {h: [p.rstrip("/") + "/" for p in ps] for h, ps in c.get("doc_targets", {}).items()}
+        for key, table in (("copy_targets", self.copy_targets), ("doc_targets", self.doc_targets)):
+            for h, ps in table.items():
+                for p in ps:
+                    parts = p.rstrip("/").split("/")[1 if p.startswith("/") else 0:]
+                    if not COPY_DEST_RE.match(p) or p == "/" or ".." in parts or "." in parts:
+                        raise ValueError(f"{key}.{h}: {p!r} is not a plain path (relative, or absolute; no ~ . ..)")
         # Relay copies (the owner's directive of 9 Dec 2026: no key of a server's own, ever; Tero 20261209T101608Z):
         # rsync from one server straight to another, with the owner's key and without the data passing the Mac. For
         # one held request at a time, the bridge starts an agent of its own, loads into it only the key the target
@@ -1762,16 +1770,27 @@ class Bridge:
         h = self.host_info(target, "read")                  # a remote.toml host, enabled; its ssh alias
         if h["local"]:
             raise Refused("copy", "the target must be a server")
-        prefixes = self.copy_targets.get(h["name"], [])
         d = dest.rstrip("/") + "/"
-        # Under an allowed path: always. The allowed path itself (8 Dec, Servers 124628Z, utxo1:src/deploy/): only
-        # with its trailing slash and only for single files (checked below), so that a folder is never poured into
-        # a shared staging root, where it could overwrite another project's files.
-        at_root = dest.endswith("/") and d in prefixes
-        if not at_root and not any(d.startswith(p) and d != p for p in prefixes):
+
+        def place(prefixes):          # (at an allowed path itself, under one) for dest, or None
+            # Under an allowed path: always. The allowed path itself (8 Dec, Servers 124628Z, utxo1:src/deploy/): only
+            # with its trailing slash and only for single files (checked below), so that a folder is never poured
+            # into a shared staging root, where it could overwrite another project's files.
+            if dest.endswith("/") and d in prefixes:
+                return True
+            return False if any(d.startswith(p) and d != p for p in prefixes) else None
+
+        at_root, docs_only = place(self.copy_targets.get(h["name"], [])), False
+        if at_root is None:
+            at_root, docs_only = place(self.doc_targets.get(h["name"], [])), True
+        if at_root is None:
+            allowed = self.copy_targets.get(h["name"], []) + [
+                p + " (documentation only)" for p in self.doc_targets.get(h["name"], [])]
             raise Refused("copy", f"{h['name']}:{dest} is not under an allowed path "
-                                  f"({', '.join(prefixes) or 'none for this host'}); the path itself takes single "
+                                  f"({', '.join(allowed) or 'none for this host'}); the path itself takes single "
                                   f"files, written with its trailing slash")
+        if docs_only and any(o.startswith("--files-from=") for o in opts):
+            raise Refused("copy", f"{h['name']}:{dest} takes documentation only: name each file, no --files-from")
         mode, _ = self.grant_mode(worker, target)
         if mode != "run":
             raise Refused("copy", f"copying to {target} needs a run grant there")
@@ -1785,6 +1804,10 @@ class Bridge:
             if at_root and os.path.isdir(real):
                 raise Refused("copy", f"{h['name']}:{dest} is an allowed path itself: single files only there; "
                                       f"copy the folder {s} into a subfolder of it")
+            # real is resolved: a link is judged (and sent) as what it points to
+            if docs_only and (not os.path.isfile(real) or not real.lower().endswith(DOC_SUFFIXES)):
+                raise Refused("copy", f"{h['name']}:{dest} takes documentation only: single files ending "
+                                      f"{' '.join(DOC_SUFFIXES)} ({s} is not one)")
             srcs.append(real + ("/" if s.endswith("/") and os.path.isdir(real) else ""))
         lists = [o for o in opts if o.startswith("--files-from=")]
         opts = [o for o in opts if not o.startswith("--files-from=")]
@@ -2263,6 +2286,8 @@ def main():
                           "git_fetch_hosts": b.git_fetch_hosts, "copy_workers": b.copy_workers,
                           "copy_targets": b.copy_targets,
                           "copy_targets_not_in_remote_toml": sorted(set(b.copy_targets) - set(hosts)),
+                          "doc_targets": b.doc_targets, "doc_suffixes": list(DOC_SUFFIXES),
+                          "doc_targets_not_in_remote_toml": sorted(set(b.doc_targets) - set(hosts)),
                           "relay_workers": b.relay_workers,
                           "relays": [dict(p, identity=os.path.basename(p["identity"])) for p in b.relays.values()],
                           "relays_not_in_remote_toml": sorted({h for k in b.relays for h in k} - set(hosts)),

@@ -195,6 +195,7 @@ class Env:
             git_fetch_hosts = {{ "git.example.org" = ["w2"] }}
             copy_workers = ["w2"]
             copy_targets = {{ "srv1" = ["deploy/", "/local/scratch/proj/deploy/"] }}
+            doc_targets = {{ "srv1" = ["/home/share/wheels/"] }}
             rsync = "{self.bin}/rsync"
             key_dir = "{self.keys}"
             held_hosts = ["srv4"]
@@ -845,6 +846,46 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(len(calls), 5)
         self.assertTrue(calls[3].endswith(" srv1.example:/local/scratch/proj/deploy/"), calls[3])
         self.assertTrue(calls[4].endswith(" srv1.example:/local/scratch/proj/deploy/g/"), calls[4])
+
+    def test_doc_targets_take_documentation_only(self):
+        """11 Dec (owner, Tero 20261211T111614Z): a shared folder takes README.md and example.py beside what is
+        shared, and never a wheel, an archive, a folder or a link."""
+        os.environ["SSH_AUTH_SOCK"] = "/test/agent.sock"
+        self.addCleanup(os.environ.pop, "SSH_AUTH_SOCK", None)
+        docs = os.path.join(self.e.w2, "docs")
+        os.makedirs(os.path.join(docs, "sub"))
+        for n in ("README.md", "example.py", "Guide.PDF", "pkg-1.0-py3-none-any.whl", "run.sh", "sub/x.md"):
+            put(os.path.join(docs, n), "x\n")
+        os.symlink(os.path.join(docs, "pkg-1.0-py3-none-any.whl"), os.path.join(docs, "link.md"))
+        put(os.path.join(docs, "list"), "README.md\n")
+        code, out, err = self.e.client(self.e.w2, "-n", "mac",
+                                       "rsync -a docs/README.md docs/example.py docs/Guide.PDF srv1:/home/share/wheels/")
+        self.assertEqual(code, 0, err)
+        calls = get(self.e.rsync_log).splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].endswith(" srv1.example:/home/share/wheels/"), calls[0])
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "rsync -a docs/README.md srv1:/home/share/wheels/v2/")
+        self.assertEqual(code, 0, err)                                  # a subfolder of it: documentation as well
+        cases = [
+            ("rsync -a docs/pkg-1.0-py3-none-any.whl srv1:/home/share/wheels/", "documentation only"),
+            ("rsync -a docs/run.sh srv1:/home/share/wheels/", "documentation only"),
+            ("rsync -a docs/README.md docs/run.sh srv1:/home/share/wheels/", "documentation only"),
+            ("rsync -a docs/sub srv1:/home/share/wheels/x/", "documentation only"),     # a folder, even of .md
+            ("rsync -a docs/sub/ srv1:/home/share/wheels/", "single files only"),
+            ("rsync -a docs/link.md srv1:/home/share/wheels/", "documentation only"),   # a .md link to a wheel
+            ("rsync -a --files-from=docs/list docs/ srv1:/home/share/wheels/x/", "no --files-from"),
+            ("rsync -a docs/README.md srv1:/home/share/wheelsx/", "documentation only)"),  # listed in the refusal
+            ("rsync -a docs/README.md srv1:/home/share/", "not under an allowed path"),
+        ]
+        for command, reason in cases:
+            with self.subTest(command=command):
+                code, _, err = self.e.client(self.e.w2, "-n", "mac", command)
+                self.assertEqual(code, 126, err)
+                self.assertIn(reason, err)
+        self.assertEqual(len(get(self.e.rsync_log).splitlines()), 2, "a refused copy reached rsync")
+        # the ordinary targets are unchanged: a wheel may still go to deploy/
+        code, out, err = self.e.client(self.e.w2, "-n", "mac", "rsync -a docs/pkg-1.0-py3-none-any.whl srv1:deploy/")
+        self.assertEqual(code, 0, err)
 
     def test_relay_copy(self):
         """9 Dec (Claudio's directive, Tero 101608Z): server to server with his key, in an agent of the copy's own
