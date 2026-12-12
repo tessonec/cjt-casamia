@@ -193,22 +193,65 @@ class Holds:
         sub = ["build", "update"]         # only these subcommands; leave out (or "*") for every use
         [[hold]]
         stop = ["tool", "node"]           # killing such a process, or stopping such a tmux/screen session
+
+    Either kind may name `hosts = ["name"]` (remote.toml names): then it holds only there (12 Dec: a host lifted from
+    held_hosts keeps its moving and deleting words held). A program entry may name `outside = ["/abs/prefix/"]`: then it
+    runs when every path it is given is absolute, plain (no `..`, `~`, `$`) and under a prefix, and waits otherwise
+    (`chmod 644 /work/x/a` runs, `chmod 644 a` or `chmod 644 /etc/a` waits). This reads words, not the remote files: a
+    link under the prefix that points out of it is not seen.
     """
     STOPPERS = {"kill", "pkill", "killall"}
     TMUX_STOP = {"kill-session", "kill-server", "kill-window", "kill-pane", "send-keys"}
+    CHMOD_MODE_OPT = re.compile(r"^-[rwxXst]+$")      # `chmod -w file`: the mode written as an option
 
-    def __init__(self, entries=()):
-        self.programs, self.stop = {}, []
-        for e in entries:
+    def __init__(self, entries=(), host=None):
+        """host None: the entries for every host (host-bound ones are kept apart in `by_host`)."""
+        self.entries = [dict(e) for e in entries]
+        self.programs, self.outside, self.stop, self.by_host = {}, {}, [], {}
+        for e in self.entries:
+            hosts = e.get("hosts")
+            if hosts is not None and (not isinstance(hosts, list) or not all(isinstance(x, str) for x in hosts)):
+                raise ValueError(f"hold {e}: hosts must be a list of host names")
+            out = e.get("outside")
+            if out is not None and (not isinstance(out, list) or not out or not all(
+                    isinstance(p, str) and p.startswith("/") and p.endswith("/") and ".." not in p for p in out)):
+                raise ValueError(f"hold {e}: outside must list absolute paths ending in /")
+            if hosts is not None:
+                for x in hosts:
+                    self.by_host.setdefault(x, []).append(e)
+                if host is None or host not in hosts:
+                    continue
             if "program" in e:
                 subs = e.get("sub")
                 self.programs[e["program"]] = None if not subs or subs == ["*"] else set(subs)
+                if out:
+                    self.outside[e["program"]] = tuple(out)
             self.stop += list(e.get("stop", []))
+
+    def for_host(self, host):
+        return Holds(self.entries, host) if host in self.by_host else self
+
+    @classmethod
+    def targets(cls, name, args):
+        """The paths a command acts on (its non-option words; for chmod/chown/chgrp not the mode or owner)."""
+        words = [a for a in args if not a.startswith("-")]
+        if name in ("chmod", "chown", "chgrp") and not any(a.startswith("--reference") for a in args) \
+                and not (name == "chmod" and any(cls.CHMOD_MODE_OPT.match(a) for a in args)):
+            words = words[1:]
+        return words
 
     def check_segment(self, name, args):
         if name not in self.programs:
             return
         subs = self.programs[name]
+        if name in self.outside:
+            paths = self.targets(name, args)
+            ok = bool(paths) and all(
+                p.startswith("/") and not set(p) & set("$~`\\") and ".." not in p.split("/")
+                and p.startswith(self.outside[name]) for p in paths)
+            if not ok:
+                raise Refused("hold", f"'{name}' outside {' '.join(self.outside[name])} waits for the owner's OK")
+            return
         if subs is None:
             raise Refused("hold", f"'{name}' waits for the owner's OK")
         hit = next((a for a in args if not a.startswith("-") and a in subs), None)   # any word, not only the first
@@ -1432,7 +1475,7 @@ class Bridge:
                 raise Refused(e.rule, f"{e.why} ({only_read})" if only_read else e.why)
         elif approved_by is None:
             try:
-                check_run(cmd, holds=self.holds)
+                check_run(cmd, holds=self.holds.for_host(h["name"]))
             except Refused as e:
                 self.to_owner(sp, rid, worker, host, mode, check, meta, cmd, data, start, e)
                 return
@@ -2281,7 +2324,11 @@ def main():
         print(json.dumps({"config": b.cfg_path, "roots": b.roots, "mac_sandbox": b.mac_sandbox,
                           "remote_toml": b.remote_toml, "remote_error": err, "hosts": hosts,
                           "hold": {p: sorted(s) if s else "all" for p, s in b.holds.programs.items()},
-                          "hold_stop": b.holds.stop, "git_push_hosts": b.git_push_hosts,
+                          "hold_stop": b.holds.stop,
+                          "hold_on_hosts": {x: [{k: v for k, v in e.items() if k != "hosts"} for e in es]
+                                            for x, es in sorted(b.holds.by_host.items())},
+                          "hold_hosts_not_in_remote_toml": sorted(set(b.holds.by_host) - set(hosts)),
+                          "git_push_hosts": b.git_push_hosts,
                           "git_push_repos": b.git_push_repos, "own_hosts": sorted(b.own_hosts),
                           "git_fetch_hosts": b.git_fetch_hosts, "copy_workers": b.copy_workers,
                           "copy_targets": b.copy_targets,

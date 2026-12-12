@@ -229,6 +229,13 @@ class Env:
             program = "loop.sh"
             [[hold]]
             stop = ["tool", "node"]
+            [[hold]]
+            program = "mv"
+            hosts = ["srv1"]
+            [[hold]]
+            program = "chmod"
+            hosts = ["srv1"]
+            outside = ["/work/srv1/"]
             """))
         self.ssh_log = os.path.join(r, "ssh.log")
         self.guard_log = os.path.join(r, "guard.log")
@@ -375,6 +382,42 @@ class TestChecks(unittest.TestCase):
         for cmd in free:
             with self.subTest(free=cmd):
                 X.check_run(cmd, holds=h)
+
+    def test_holds_on_one_host(self):
+        """12 Dec (Claudio "lift restrictions for benteveo", Ombu 20261212T021527Z): a host out of held_hosts keeps its
+        moving and permission words held; chmod/chown run only on plain absolute paths under the work folder."""
+        entries = [{"program": "mv", "hosts": ["box"]},
+                   {"program": "chmod", "hosts": ["box"], "outside": ["/work/box/"]},
+                   {"program": "chown", "hosts": ["box"], "outside": ["/work/box/"]},
+                   {"program": "tool"}]
+        all_hosts = X.Holds(entries)
+        box = all_hosts.for_host("box")
+        self.assertIs(all_hosts.for_host("other"), all_hosts)
+        held = ["mv a b", "mv /work/box/a /work/box/b", "cd /work/box && mv a b", "bash -c 'mv a b'",
+                "chmod 644 a", "chmod 644 /etc/x", "chmod -R u+w /work/box/../etc", "chmod 644 /work/boxx/a",
+                "chmod 644 $HOME/a", "chmod 644 ~/a", "chmod u+w", "chmod -w /etc/a /work/box/a",
+                "chmod -w /work/box/a /etc/a", "chmod 644 /work/box/a /etc/a", "chown agent /etc/a",
+                "chown agent:agent a", "chown --reference=/work/box/a /etc/b", "find /work -exec chmod 600 {} +",
+                "tool x", "rm /work/box/a", "find /work/box -delete", "rsync -a --delete a/ b/",
+                "rsync -a --remove-source-files a/ b/"]
+        free = ["ls -la /work/box/data-archive", "chmod 644 /work/box/a", "chmod -R u+w,g+r /work/box/db/",
+                "chmod -w /work/box/a", "chown -R agent:agent /work/box/data", "chown --reference=/work/box/a /work/box/b",
+                "sha1sum /photos/a.jpg", "cp a /work/box/b", "python3 -m index run"]
+        for cmd in held:
+            with self.subTest(held=cmd):
+                with self.assertRaises(X.Refused):
+                    X.check_run(cmd, holds=box)
+        for cmd in free:
+            with self.subTest(free=cmd):
+                X.check_run(cmd, holds=box)
+        for cmd in ("mv a b", "chmod 644 /etc/x", "chown agent a"):    # other hosts: not held
+            with self.subTest(other=cmd):
+                X.check_run(cmd, holds=all_hosts)
+        for bad in ({"program": "mv", "hosts": "box"}, {"program": "chmod", "outside": ["work/"]},
+                    {"program": "chmod", "outside": ["/work"]}, {"program": "chmod", "outside": ["/a/../b/"]}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    X.Holds([bad])
 
     def test_durations(self):
         self.assertEqual([X.parse_duration(t) for t in ("90", "90s", "10m", "30min", "2h", "1 h")],
@@ -1174,6 +1217,19 @@ class TestBridge(unittest.TestCase):
         self.assertIn("srv4.example", get(self.e.ssh_log).splitlines())      # ran once, after the OK
         code, _, err = self.e.client(self.e.w2, "-n", "srv1", "echo free")     # other hosts are not held
         self.assertEqual(code, 0, err)
+
+    def test_host_bound_hold(self):
+        """12 Dec: a [[hold]] with hosts = [...] holds only there (the alias finds the same host); elsewhere it runs."""
+        code, _, err = self.e.client(self.e.w2, "-n", "srv1", "mv a b")
+        self.assertEqual(code, 76, err)
+        self.assertIn("'mv' waits for the owner's OK", err)
+        code, _, err = self.e.client(self.e.w2, "-n", "srv1.long", "chmod 644 /etc/x")
+        self.assertEqual(code, 76, err)
+        self.assertIn("outside /work/srv1/", err)
+        self.assertFalse(os.path.exists(self.e.ssh_log))                     # nothing reached the server
+        code, _, err = self.e.client(self.e.w2, "-n", "srv1", "chmod 644 /work/srv1/a || echo ran")
+        self.assertEqual(code, 0, err)                          # sent on (the fake server has no such file)
+        self.assertIn("srv1.example", get(self.e.ssh_log).splitlines())
 
     def test_server_through_wrapper(self):
         code, out, err = self.e.client(self.e.w2, "-n", "srv1", "echo \"it's $((6*7))\"; exit 5")
