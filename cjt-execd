@@ -31,6 +31,7 @@ import concurrent.futures
 import datetime as dt
 import errno
 import faulthandler
+import fcntl
 import glob
 import hashlib
 import json
@@ -54,6 +55,7 @@ WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,80}$")
 OUTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 REMOTE_FORMAT = "bdlt-remote/1"
 EXIT_TIMEOUT, EXIT_BRIDGE, EXIT_REFUSED, EXIT_PENDING = 124, 125, 126, 76
+EXIT_LOCKED = 3                   # the bridge itself: another bridge holds the lock (cjt-execd-run waits and tries again)
 
 
 class Refused(Exception):
@@ -2260,11 +2262,29 @@ class Bridge:
             self.clean()
             self.last_clean = t
 
+    def take_lock(self):
+        """One bridge per log folder (13 Dec: it may run from a tmux session as well as from launchd; two would both
+        answer the same requests). The lock goes with the process, so a crash never leaves it behind."""
+        path = os.path.join(self.log_dir, "cjt-execd.lock")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            other = os.pread(fd, 32, 0).decode(errors="replace").strip()
+            os.close(fd)
+            print(f"cjt-execd: another bridge is running (pid {other or '?'}, {path}); not starting a second one",
+                  file=sys.stderr)
+            sys.exit(EXIT_LOCKED)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
+        self.lock_fd = fd
+
     def serve(self, once=False):
         if not once:                      # `kill -USR1 <pid>` writes every thread's stack to the bridge's stderr file
             faulthandler.register(signal.SIGUSR1, all_threads=True)
         for d in ("out", "requests", "pending", "pending/done", "jobs"):
             os.makedirs(os.path.join(self.log_dir, d), mode=0o700, exist_ok=True)
+        self.take_lock()
         if not once:                      # a restart cuts what was running: say so to those still waiting
             try:
                 self.scan()

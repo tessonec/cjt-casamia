@@ -1218,6 +1218,28 @@ class TestBridge(unittest.TestCase):
         code, _, err = self.e.client(self.e.w2, "-n", "srv1", "echo free")     # other hosts are not held
         self.assertEqual(code, 0, err)
 
+    def test_one_bridge_per_log_folder(self):
+        """13 Dec: the bridge may run from a tmux session (cjt-execd-run) as well as from launchd: a second one on the
+        same log folder stops at once with exit 3, and the first keeps serving. The lock goes with the process."""
+        first = subprocess.Popen([sys.executable, BRIDGE, "--config", self.e.config],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            lock = os.path.join(self.e.logs, "cjt-execd.lock")
+            for _ in range(200):
+                if os.path.exists(lock) and get(lock).strip() == str(first.pid):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(get(lock).strip(), str(first.pid), "the first bridge wrote no lock")
+            second = subprocess.run([sys.executable, BRIDGE, "--config", self.e.config, "--once"],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(second.returncode, 3, second.stderr)
+            self.assertIn(f"another bridge is running (pid {first.pid}", second.stderr)
+            self.assertIsNone(first.poll())                                    # the first one still serves
+        finally:
+            first.terminate()
+            first.wait(timeout=10)
+        self.e.bridge_once()                                                   # free again once it has gone
+
     def test_host_bound_hold(self):
         """12 Dec: a [[hold]] with hosts = [...] holds only there (the alias finds the same host); elsewhere it runs."""
         code, _, err = self.e.client(self.e.w2, "-n", "srv1", "mv a b")

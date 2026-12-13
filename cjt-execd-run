@@ -1,0 +1,86 @@
+#!/bin/sh
+# cjt-execd-run: keep the cjt-exec bridge running in a tmux session started from Terminal.
+#
+# Why: macOS Local Network privacy never asks for a launchd job, so the bridge under launchd gets "No route to host" for
+# every address on the home network. A process started from Terminal counts as Terminal's, which has that permission.
+# So, on a Mac at home, the bridge runs here instead of under launchd (stop the launchd job first: see `help`).
+#
+#   cjt-execd-run start     start the session (its own tmux server, socket "cjt-execd"), unless it runs already
+#   cjt-execd-run stop      stop the session (the bridge stops with it)
+#   cjt-execd-run status    is it running; the bridge's pid
+#   cjt-execd-run attach    look at it (leave with Ctrl-b d)
+#   cjt-execd-run loop      what the session runs: the bridge, started again 5 s after it ends
+#
+# Run `start` from Terminal itself (or a .command login item), never from a sandboxed tool: the bridge inherits it.
+# Settings (environment): CJT_EXECD_PYTHON (default /opt/homebrew/bin/python3, else python3), CJT_EXEC_CONFIG
+# (default ~/.config/cjt-exec/config.toml), CJT_EXECD_LOG (default ~/Library/Logs/cjt-exec/cjt-execd.err).
+set -eu
+
+SESSION=cjt-execd
+TMUX_CMD="tmux -L $SESSION"
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+BRIDGE=$HERE/cjt-execd
+CONFIG=${CJT_EXEC_CONFIG:-$HOME/.config/cjt-exec/config.toml}
+LOG=${CJT_EXECD_LOG:-$HOME/Library/Logs/cjt-exec/cjt-execd.err}
+if [ -n "${CJT_EXECD_PYTHON:-}" ]; then PY=$CJT_EXECD_PYTHON
+elif [ -x /opt/homebrew/bin/python3 ]; then PY=/opt/homebrew/bin/python3
+else PY=$(command -v python3); fi
+
+say() { printf 'cjt-execd-run: %s\n' "$*"; }
+running() { $TMUX_CMD has-session -t "$SESSION" 2>/dev/null; }
+
+case ${1:-help} in
+  start)
+    command -v tmux >/dev/null || { say "tmux is not installed"; exit 1; }
+    if running; then say "already running (cjt-execd-run attach to look)"; exit 0; fi
+    if launchctl print "gui/$(id -u)/cjt.casamia.cjt-execd" >/dev/null 2>&1; then
+      say "the launchd job cjt.casamia.cjt-execd is still loaded; stop it first (cjt-execd-run help)"; exit 1
+    fi
+    mkdir -p "$(dirname "$LOG")"
+    $TMUX_CMD new-session -d -s "$SESSION" "$HERE/cjt-execd-run loop"
+    say "started: tmux session $SESSION (cjt-execd-run attach to look; the bridge logs to $LOG)"
+    ;;
+  loop)
+    while :; do
+      printf '%s cjt-execd-run: starting the bridge\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$LOG"
+      # a clean environment, as launchd gives: the Terminal's own variables never reach the commands the bridge runs
+      set +e
+      env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" SHELL=/bin/sh \
+        PATH=/usr/bin:/bin:/usr/sbin:/sbin TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-en_US.UTF-8}" \
+        ${SSH_AUTH_SOCK:+SSH_AUTH_SOCK="$SSH_AUTH_SOCK"} \
+        "$PY" "$BRIDGE" --config "$CONFIG" 2>>"$LOG"
+      code=$?
+      set -e
+      if [ "$code" -eq 3 ]; then wait=30; why="another bridge holds the lock"; else wait=5; why="exit $code"; fi
+      printf '%s cjt-execd-run: the bridge ended (%s); again in %s s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$why" "$wait" \
+        | tee -a "$LOG"
+      sleep "$wait"
+    done
+    ;;
+  stop)
+    if running; then $TMUX_CMD kill-session -t "$SESSION"; say "stopped"; else say "not running"; fi
+    ;;
+  status)
+    if running; then
+      pid=$(cat "$(dirname "$LOG")/cjt-execd.lock" 2>/dev/null || true)
+      say "running (tmux session $SESSION; bridge pid ${pid:-unknown})"
+    else
+      say "not running"; exit 1
+    fi
+    ;;
+  attach)
+    exec $TMUX_CMD attach -t "$SESSION"
+    ;;
+  *)
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    cat <<'EOF'
+
+Switching a Mac from the launchd job to this session (in Terminal; when no worker waits on a request):
+  launchctl bootout gui/$(id -u)/cjt.casamia.cjt-execd
+  launchctl disable gui/$(id -u)/cjt.casamia.cjt-execd
+  <this folder>/cjt-execd-run start
+Back to launchd: cjt-execd-run stop; launchctl enable gui/$(id -u)/cjt.casamia.cjt-execd; then
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/cjt.casamia.cjt-execd.plist
+EOF
+    ;;
+esac
