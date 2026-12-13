@@ -16,6 +16,7 @@
 # (default ~/.config/cjt-exec/config.toml), CJT_EXECD_LOG (default ~/Library/Logs/cjt-exec/cjt-execd.err).
 set -eu
 
+PATH=$PATH:/opt/homebrew/bin:/usr/local/bin        # tmux, when opened as a .command with a short PATH
 SESSION=cjt-execd
 TMUX_CMD="tmux -L $SESSION"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
