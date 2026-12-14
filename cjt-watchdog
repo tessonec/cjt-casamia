@@ -1,0 +1,304 @@
+#!/opt/homebrew/bin/python3
+"""cjt-watchdog: restarts long jobs in tmux whose progress has stopped. No AI, no tokens: one pass every 5 minutes.
+
+    cjt-watchdog status        one line per job: state, last progress, restarts in a row
+    cjt-watchdog check         one pass now
+    cjt-watchdog loop          a pass every [watchdog] every seconds (what the session runs)
+    cjt-watchdog start | stop  the tmux session cjt-watchdog that runs the loop (start it from Terminal)
+    cjt-watchdog reset NAME    forget a job's restarts and its "gave up" (after fixing it by hand)
+
+Registry (TOML): $CJT_WATCHDOG_REGISTRY, else ../exec/watchdog.toml beside this script, else
+~/.config/cjt-watchdog/jobs.toml.
+
+    [watchdog]
+    every = 300                          # seconds between passes
+    messages = "~/path/to/messages"      # where the one report per give-up goes (a CJT Milestones message)
+    to = ["cjt-coordinator"]
+
+    [[job]]
+    name = "fetch"                       # also the tmux session, unless session = "..."
+    command = "cd ~/x && python3 job.py --loop"     # how to start it again (run by sh in a new tmux session)
+    progress = ["~/x/job.log"]           # files: a change of size or time is progress
+    progress_cmd = "python3 ~/x/job.py status"      # optional: a change of its output is progress too (60 s limit)
+    stall_minutes = 15                   # no progress for this long: a stall
+    restart = true                       # false: a one-shot; on a stall it only reports, once
+    enabled = true                       # false: leave it alone (a job stopped on purpose is not started again)
+
+A restartable job whose session is gone (a crash, a reboot) is started again: set enabled = false to stop one for good.
+
+On a stall the job's processes (the tmux pane and every descendant) get TERM, then KILL, and the session starts again
+with its command. Three restarts in a row with no progress between them, or a process that does not die (stuck in the
+kernel): no more retries, one message, and the job waits for `reset`. Jobs restarted here run under the tmux server they
+were in, so they keep that server's permissions (start that server, and this loop, from Terminal).
+"""
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+STATE_DIR = os.path.expanduser(os.environ.get("CJT_WATCHDOG_STATE", "~/Library/Logs/cjt-watchdog"))
+TMUX = os.environ.get("CJT_WATCHDOG_TMUX", "tmux").split()   # tests: "tmux -L test"
+SESSION = "cjt-watchdog"
+MAX_RESTARTS = 3
+
+
+def registry_path():
+    for p in (os.environ.get("CJT_WATCHDOG_REGISTRY", ""), os.path.join(HERE, "..", "exec", "watchdog.toml"),
+              "~/.config/cjt-watchdog/jobs.toml"):
+        if p and os.path.isfile(os.path.expanduser(p)):
+            return os.path.expanduser(p)
+    sys.exit("cjt-watchdog: no registry (set CJT_WATCHDOG_REGISTRY)")
+
+
+def load():
+    with open(registry_path(), "rb") as f:
+        reg = tomllib.load(f)
+    jobs = []
+    for j in reg.get("job", []):
+        if j.get("enabled", True) is False:   # stopped on purpose: not watched, not restarted
+            continue
+        if not j.get("name") or not j.get("command") and j.get("restart", True):
+            raise SystemExit(f"cjt-watchdog: job {j}: name and command are needed")
+        j.setdefault("session", j["name"])
+        j.setdefault("stall_minutes", 15)
+        j.setdefault("restart", True)
+        j.setdefault("progress", [])
+        jobs.append(j)
+    return reg.get("watchdog", {}), jobs
+
+
+def now():
+    return time.time()
+
+
+def stamp(t=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t or now()))
+
+
+def log(line):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "watchdog.log"), "a") as f:
+        f.write(f"{stamp()} {line}\n")
+
+
+def read_state():
+    try:
+        with open(os.path.join(STATE_DIR, "state.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = os.path.join(STATE_DIR, ".state.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, os.path.join(STATE_DIR, "state.json"))
+
+
+def tmux(*args, **kw):
+    return subprocess.run(TMUX + list(args), capture_output=True, text=True, timeout=30, **kw)
+
+
+def signature(job):
+    """What must change for progress: each file's size and mtime, and the progress command's output."""
+    parts = []
+    for p in job["progress"]:
+        try:
+            s = os.stat(os.path.expanduser(p))
+            parts.append(f"{p}:{s.st_size}:{s.st_mtime_ns}")
+        except OSError:
+            parts.append(f"{p}:missing")
+    if job.get("progress_cmd"):
+        try:
+            r = subprocess.run(["/bin/sh", "-c", job["progress_cmd"]], capture_output=True, timeout=60)
+            parts.append(hashlib.sha256(r.stdout).hexdigest())
+        except subprocess.TimeoutExpired:
+            parts.append("progress_cmd:timeout")
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def tree(roots):
+    """Every descendant of the given pids (and the pids), from one `ps`."""
+    ps = os.environ.get("CJT_WATCHDOG_PS", "ps").split()          # tests: a stand-in (no ps in a sandbox)
+    out = subprocess.run(ps + ["-A", "-o", "pid=,ppid=,stat="], capture_output=True, text=True).stdout
+    kids, stat = {}, {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 3:
+            kids.setdefault(int(f[1]), []).append(int(f[0]))
+            stat[int(f[0])] = f[2]
+    seen, todo = set(), [p for p in roots if p in stat]
+    while todo:
+        p = todo.pop()
+        if p not in seen:
+            seen.add(p)
+            todo += kids.get(p, [])
+    return seen, stat
+
+
+def alive(pids):
+    left = []
+    for p in pids:
+        try:
+            os.kill(p, 0)
+            left.append(p)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            left.append(p)
+    return left
+
+
+def stop_job(job):
+    """TERM, then KILL, the pane's processes. Returns the pids that would not die ([] = all gone)."""
+    r = tmux("list-panes", "-s", "-t", job["session"], "-F", "#{pane_pid}")
+    roots = [int(x) for x in r.stdout.split()] if r.returncode == 0 else []
+    pids, stat = tree(roots)
+    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        for p in alive(pids):
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+        for _ in range(wait * 2):
+            if not alive(pids):
+                break
+            time.sleep(0.5)
+    left = alive(pids)
+    if left:
+        _, stat = tree(left)
+        return [f"{p}({stat.get(p, '?')})" for p in left]
+    tmux("kill-session", "-t", job["session"])
+    return []
+
+
+def start_job(job):
+    tmux("new-session", "-d", "-s", job["session"], job["command"])
+
+
+def report(cfg, job, why):
+    folder = os.path.expanduser(cfg.get("messages", ""))
+    to = cfg.get("to", ["cjt-coordinator", "cjt-knowledge"])
+    if not folder or not os.path.isdir(folder):
+        log(f"{job['name']}: report not written (no messages folder): {why}")
+        return
+    when = now()
+    while True:                       # two reports in one second: the next second, never over another message
+        t = stamp(when)
+        name = f"{t.replace('-', '').replace(':', '')}_cjt-casamia_to_{'_'.join(to)}_status.md"
+        if not os.path.exists(os.path.join(folder, name)):
+            break
+        when += 1
+    body = (f"---\ntype: message\nproject: cjt-casamia\nworker: cjt-casamia\ntime: {t}\nto: [{', '.join(to)}]\n"
+            f"kind: status\ntitle: \"cjt-watchdog: {job['name']} stopped making progress; {why}. No more restarts\"\n---\n\n"
+            f"- **Job:** `{job['name']}` (tmux session `{job['session']}`), progress from "
+            f"{', '.join('`' + p + '`' for p in job['progress']) or '-'}"
+            f"{' and `' + job['progress_cmd'] + '`' if job.get('progress_cmd') else ''}.\n"
+            f"- **What happened:** {why}.\n"
+            f"- **Now:** the watchdog leaves it alone. After a fix: `cjt-watchdog reset {job['name']}`.\n"
+            f"- Log: `~/Library/Logs/cjt-watchdog/watchdog.log`.\n\n"
+            "Written by cjt-watchdog (a program, no AI run). Supervised by Claudio J. Tessone.\n")
+    with open(os.path.join(folder, name), "w") as f:
+        f.write(body)
+    log(f"{job['name']}: reported to {', '.join(to)}: {why}")
+
+
+def check():
+    cfg, jobs = load()
+    st = read_state()
+    t = now()
+    for job in jobs:
+        s = st.setdefault(job["name"], {"sig": None, "changed": t, "restarts": 0, "gave_up": "", "state": "new"})
+        sig = signature(job)
+        running = tmux("has-session", "-t", job["session"]).returncode == 0
+        if sig != s["sig"]:
+            if s["sig"] is not None and (s["restarts"] or s["gave_up"]):
+                log(f"{job['name']}: progress again")
+            s.update(sig=sig, changed=t, restarts=0, gave_up="", state="ok" if running else "ended")
+            continue
+        if s["gave_up"]:
+            continue
+        if not running and not job["restart"]:
+            s["state"] = "ended"
+            continue
+        if running and t - s["changed"] < job["stall_minutes"] * 60:
+            s["state"] = "ok"
+            continue
+        why = (f"no progress for {int((t - s['changed']) // 60)} min" if running
+               else "its tmux session is gone")
+        if not job["restart"]:
+            s.update(gave_up=why, state="stalled")
+            report(cfg, job, why)
+            continue
+        if s["restarts"] >= MAX_RESTARTS:
+            s.update(gave_up=f"{why} after {MAX_RESTARTS} restarts in a row", state="gave up")
+            report(cfg, job, s["gave_up"])
+            continue
+        stuck = stop_job(job) if running else []
+        if stuck:
+            s.update(gave_up=f"{why}; processes that do not die (stuck in the kernel?): {' '.join(stuck)}",
+                     state="gave up")
+            report(cfg, job, s["gave_up"])
+            continue
+        start_job(job)
+        s["restarts"] += 1
+        s.update(changed=t, state=f"restarted {s['restarts']}")
+        log(f"{job['name']}: {why}; restarted ({s['restarts']} in a row)")
+    write_state(st)
+
+
+def status():
+    _, jobs = load()
+    st = read_state()
+    t = now()
+    for job in jobs:
+        s = st.get(job["name"])
+        if not s:
+            print(f"{job['name']}: not checked yet")
+            continue
+        ago = int((t - s["changed"]) // 60)
+        extra = f"; gave up: {s['gave_up']}" if s["gave_up"] else ""
+        print(f"{job['name']}: {s['state']}, last progress {ago} min ago, restarts {s['restarts']}{extra}")
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        status()
+    elif cmd == "check":
+        check()
+    elif cmd == "loop":
+        while True:
+            try:
+                check()
+            except Exception as e:          # one bad pass must not end the loop
+                log(f"ERROR {type(e).__name__}: {e}")
+            time.sleep(int(load()[0].get("every", 300)))
+    elif cmd == "start":
+        if tmux("has-session", "-t", SESSION).returncode == 0:
+            print("cjt-watchdog: already running")
+        else:
+            tmux("new-session", "-d", "-s", SESSION, f"{sys.executable} {os.path.realpath(__file__)} loop")
+            print("cjt-watchdog: started (tmux session cjt-watchdog); cjt-watchdog status")
+    elif cmd == "stop":
+        tmux("kill-session", "-t", SESSION)
+        print("cjt-watchdog: stopped")
+    elif cmd == "reset" and len(sys.argv) == 3:
+        st = read_state()
+        st.pop(sys.argv[2], None)
+        write_state(st)
+        print(f"cjt-watchdog: {sys.argv[2]} reset")
+    else:
+        print(__doc__.split("\n\n")[1])
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
