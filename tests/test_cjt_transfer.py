@@ -43,7 +43,12 @@ class Transfer(unittest.TestCase):
         self.ssh_args = os.path.join(self.root, "ssh.args")
         self.ssh = os.path.join(self.bin, "fake-ssh")
         with open(self.ssh, "w") as f:
-            f.write(f'#!/bin/sh\nfor a; do printf "%s\\n" "$a"; done > "{self.ssh_args}"\nexit "${{FAKE_SSH_CODE:-1}}"\n')
+            # FAKE_SSH_SEQ="1 255": the exit code per call (the last one repeats), for a source that stops answering
+            self.ssh_calls = os.path.join(self.root, "ssh.calls")
+            f.write(f'#!/bin/sh\nfor a; do printf "%s\\n" "$a"; done > "{self.ssh_args}"\n'
+                    f'echo x >> "{self.ssh_calls}"\nn=$(grep -c . "{self.ssh_calls}")\n'
+                    'c=\nfor s in ${FAKE_SSH_SEQ:-}; do c=$s; n=$((n - 1)); [ "$n" -le 0 ] && break; done\n'
+                    'exit "${c:-${FAKE_SSH_CODE:-1}}"\n')
         os.chmod(self.ssh, 0o755)
         self.set_where("home")
         for k in ("photos-box", "archive-box"):
@@ -315,8 +320,7 @@ class Transfer(unittest.TestCase):
         self.assertEqual(a[-2], "tessonec@10.0.0.23:")
         self.assertIn("-o HostKeyAlias=100.64.0.1", a[a.index("-e") + 1])
         self.assertIn("(local 10.0.0.23)", out)
-        with open(self.pings) as f:
-            self.assertTrue(all("100.64.0.1" in p for p in f.read().splitlines()))  # the home check stays on Tailscale
+        self.assertFalse(os.path.exists(self.pings))       # 14 Dec: the local login is the home check; no ping
         code, out, err = self.run_it("pull", "archive", "mac", FAKE_SSH_CODE=255)   # no answer, or from= refuses it
         self.assertEqual(code, 0, err)
         a = self.sent()
@@ -338,6 +342,72 @@ class Transfer(unittest.TestCase):
                 code, _, err = self.run_it("pull", "photos", "mac")
                 self.assertEqual(code, 2, err)
                 self.assertFalse(os.path.exists(self.ssh_args), "the test login ran")
+
+    def test_home_by_the_local_login_when_tailscale_is_down(self):
+        """Claudio, 14 Dec: a VPN on the source stops Tailscale; the home network still works, so the pull must run."""
+        self.home_routes("lan archive mac 10.0.0.23\n")
+        for where in ("timeout", "derp"):
+            with self.subTest(where=where):
+                self.set_where(where)
+                code, out, err = self.run_it("pull", "archive", "mac")
+                self.assertEqual(code, 0, err)
+                self.assertIn("(home only)", out)
+                self.assertIn("(local 10.0.0.23)", out)
+                self.assertEqual(self.sent()[-2], "tessonec@10.0.0.23:")
+                self.assertFalse(os.path.exists(self.pings))
+                code, out, _ = self.run_it("home", "archive", "mac")
+                self.assertEqual(code, 0)
+                self.assertIn("home: 10.0.0.23 lets the key in", out)
+        # neither the local login nor a direct pong: away, and the line names both
+        os.remove(self.args)
+        code, out, err = self.run_it("pull", "archive", "mac", FAKE_SSH_CODE=255)
+        self.assertEqual(code, 75, err)
+        self.assertIn("no login at 10.0.0.23 and no direct pong via 10.0.0.*", out)
+        self.assertFalse(os.path.exists(self.args), "rsync ran away from home")
+        code, out, _ = self.run_it("home", "archive", "mac", FAKE_SSH_CODE=255)
+        self.assertEqual(code, 75)
+        self.assertIn("no login at 10.0.0.23 and no direct pong", out)
+        # no local login but a direct pong: over Tailscale, as before
+        self.set_where("home")
+        code, out, err = self.run_it("pull", "archive", "mac", FAKE_SSH_CODE=255)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.sent()[-2], "tessonec@100.64.0.1:")
+
+    def test_a_lan_address_outside_the_home_prefix_is_no_proof_of_home(self):
+        self.home_routes("lan archive mac 10.9.9.9\n")
+        self.set_where("derp")
+        code, out, err = self.run_it("pull", "archive", "mac")             # it lets the key in, but it is not home
+        self.assertEqual(code, 75, err)
+        self.assertFalse(os.path.exists(self.args), "rsync ran away from home")
+        code, _, _ = self.run_it("home", "archive", "mac")
+        self.assertEqual(code, 75)
+        self.set_where("home")
+        code, out, err = self.run_it("pull", "archive", "mac")             # home by the pong; the copy still goes local
+        self.assertEqual(code, 0, err)
+        self.assertIn("(local 10.9.9.9)", out)
+
+    def test_a_local_copy_goes_on_without_tailscale_and_stops_when_the_source_leaves(self):
+        self.home_routes("lan archive mac 10.0.0.23\n")
+        self.set_where("timeout")
+        t = time.time()                                    # the checks during the copy pass by the local login
+        code, out, err = self.run_it("pull", "archive", "mac", FAKE_RSYNC_SLEEP=7, CJT_TRANSFER_CHECK_EVERY=2)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("AWAY", out)
+        self.assertGreater(time.time() - t, 6)
+        self.assertFalse(os.path.exists(self.pings))
+        os.remove(self.ssh_calls)
+        t = time.time()                                    # start, one check, then no answer and no pong
+        code, out, err = self.run_it("pull", "archive", "mac", FAKE_RSYNC_SLEEP=40, CJT_TRANSFER_CHECK_EVERY=2,
+                                     FAKE_SSH_SEQ="1 1 255")
+        self.assertLess(time.time() - t, 30, "the copy was not stopped")
+        self.assertEqual(code, 75, err)
+        self.assertIn("left the home network", out)
+        os.remove(self.ssh_calls)
+        self.set_where("home")                             # the local login fails once, the pong still says home
+        code, out, err = self.run_it("pull", "archive", "mac", FAKE_RSYNC_SLEEP=7, CJT_TRANSFER_CHECK_EVERY=2,
+                                     FAKE_SSH_SEQ="1 255")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("AWAY", out)
 
     def test_a_route_twice_is_refused(self):
         self.write_routes("pull photos mac tessonec@100.64.0.1 ~/.ssh/photos-box ~/Transfer/photos\n" * 2)

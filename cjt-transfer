@@ -11,8 +11,9 @@
 #   pull    ROUTE SOURCE USER@ADDRESS KEYFILE DEST    a source to pull from, with this machine's key for it
 #   exclude ROUTE PATTERN                            an --exclude for every pull of ROUTE (a pattern may start with #)
 #   skip    ROUTE SOURCE PATTERN                     an --exclude for that source only (e.g. a NAS's own metadata)
-#   home    ROUTE SOURCE LANPREFIX                   home-only: pull only while Tailscale reaches the source directly
-#                                                    at an address starting with LANPREFIX (e.g. 10.0.0.); checked
+#   home    ROUTE SOURCE LANPREFIX                   home-only: pull only while the source's lan address (below, if it
+#                                                    starts with LANPREFIX) lets the key in, or Tailscale reaches it
+#                                                    directly at an address starting with LANPREFIX (e.g. 10.0.0.); checked
 #                                                    before the start and every 5 min during it; away: exit 75, and a
 #                                                    running copy stops (--partial keeps the part; the next run resumes)
 #   limit   ROUTE SOURCE KBPS                        rsync --bwlimit=KBPS (KiB/s) for that source
@@ -52,6 +53,17 @@ at_home() {
   pong=$("$TAILSCALE" ping -c 5 --timeout 5s "$1" 2>&1 | grep -F " via $2" | tail -n 1)
   [ -n "$pong" ]
 }
+# lan_login USER KEY LAN ALIAS: one ssh login at the source's local address with the route's key (5 s), the host key
+# checked under ALIAS. The other side's forced command (rrsync) refuses a login without a command with its own exit
+# code; 255 is ssh's own: no answer, a wrong host key, or the key refused (its from= lock lacks this box's address).
+lan_login() {
+  "$SSH" -n -i "$2" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+    -o ConnectTimeout=5 -o HostKeyAlias="$4" "$1@$3" >/dev/null 2>&1
+  [ $? -ne 255 ]
+}
+# lan_is_home LAN PREFIX: a login at LAN proves "at home" when LAN is itself a home address (Claudio, 14 Dec: at home
+# the local network, whatever the VPN does to Tailscale). This box never leaves home, so its LAN is the home network.
+lan_is_home() { [ -n "$1" ] && [ -n "$2" ] && case $1 in "$2"*) true ;; *) false ;; esac; }
 case ${1:-} in list | pull | home)
   [ -r "$ROUTES" ] || die "no routes file ($ROUTES): this machine has no copy routes" ;;
 esac
@@ -69,11 +81,17 @@ home)
   printf '%s\n' "$3" | grep -Eq "$NAME_RE" || die "not a source name: $3"
   prefix=$(source_value home "$2" "$3") || exit 2      # die in $(...) only ends the subshell
   [ -n "$prefix" ] || die "route '$2' source '$3' is not home-only"
-  addr=$(entries pull | awk -v r="$2" -v s="$3" '$2 == r && $3 == s { print $4; exit }')
-  addr=${addr#*@}
+  remote=$(entries pull | awk -v r="$2" -v s="$3" '$2 == r && $3 == s { print $4; exit }')
+  key=$(entries pull | awk -v r="$2" -v s="$3" '$2 == r && $3 == s { print $5; exit }')
+  case $key in "~/"*) key=$HOME/${key#"~/"} ;; esac
+  addr=${remote#*@}
   [ -n "$addr" ] || die "no route '$2' with source '$3' here (cjt-transfer list)"
+  lan=$(source_value lan "$2" "$3") || exit 2
+  if lan_is_home "$lan" "$prefix" && lan_login "${remote%@*}" "$key" "$lan" "$addr"; then
+    echo "home: $lan lets the key in"; exit 0
+  fi
   if at_home "$addr" "$prefix"; then echo "home: $pong"; exit 0; fi
-  echo "away: no direct pong from $addr via $prefix*"; exit $AWAY ;;
+  echo "away: ${lan:+no login at $lan and }no direct pong from $addr via $prefix*"; exit $AWAY ;;
 pull)
   [ $# -ge 3 ] || die "usage: cjt-transfer pull ROUTE SOURCE [-n] [--only FOLDER]"
   route=$2 source=$3 dry= only=
@@ -136,23 +154,21 @@ pull)
   for p in $(entries skip | awk -v r="$route" -v s="$source" '$2 == r && $3 == s && $4 != "" { print $4 }'); do
     excl="$excl --exclude=$p"
   done
-  if [ -n "$prefix" ] && ! at_home "$ts" "$prefix"; then
-    echo "AWAY $(now) $route $source: not on the home network (no direct pong via $prefix*), not started"
+  # Claudio, 10 Dec: at home the local address, Tailscale only when that fails. 14 Dec: the local login comes first
+  # and, at a home address, is itself the proof of "at home"; the Tailscale pong is asked only when it fails (a VPN
+  # on the source can stop Tailscale while the home network still works).
+  user=${remote%@*} uselan=
+  if [ -n "$lan" ] && lan_login "$user" "$key" "$lan" "$ts"; then uselan=1; fi
+  if [ -n "$prefix" ] && ! { [ -n "$uselan" ] && lan_is_home "$lan" "$prefix"; } && ! at_home "$ts" "$prefix"; then
+    echo "AWAY $(now) $route $source: not on the home network (${lan:+no login at $lan and }no direct pong via $prefix*), not started"
     exit $AWAY
   fi
   sshe="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
   via=
-  if [ -n "$lan" ]; then
-    # Claudio, 10 Dec: at home the local address, Tailscale only when that fails. The other side's forced command
-    # (rrsync) refuses a login without a command with its own exit code; 255 is ssh's own: no answer, or key refused
-    # (its from= lock does not list this box's local address yet)
-    "$SSH" -n -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
-      -o ConnectTimeout=5 -o HostKeyAlias="$ts" "${remote%@*}@$lan" >/dev/null 2>&1
-    if [ $? -ne 255 ]; then
-      remote=${remote%@*}@$lan sshe="$sshe -o HostKeyAlias=$ts" via=" (local $lan)"
-    else
-      via=" (Tailscale $ts: $lan did not let the key in or did not answer)"
-    fi
+  if [ -n "$uselan" ]; then
+    remote=$user@$lan sshe="$sshe -o HostKeyAlias=$ts" via=" (local $lan)"
+  elif [ -n "$lan" ]; then
+    via=" (Tailscale $ts: $lan did not let the key in or did not answer)"
   fi
   mkdir -p "$dest" || die "cannot make $dest"
   # The lock holds the runner's PID. A lock whose PID is gone (the box rebooted mid-copy) is taken over, so a
@@ -187,7 +203,9 @@ pull)
       [ "$waited" -ge "$CHECK_EVERY" ] || continue
       waited=0
       kill -0 "$pid" 2>/dev/null || break
-      if ! at_home "$ts" "$prefix"; then
+      # still at home: the local login (when the copy runs over it), else the Tailscale pong; away only if both fail
+      if ! { [ -n "$uselan" ] && lan_is_home "$lan" "$prefix" && lan_login "$user" "$key" "$lan" "$ts"; } &&
+         ! at_home "$ts" "$prefix"; then
         left=1
         echo "AWAY $(now) $route $source: left the home network, stopping (the next run resumes)"
         kill "$pid" 2>/dev/null
