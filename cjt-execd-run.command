@@ -4,4 +4,5 @@
 # runs already. The window may be closed after.
 d=$(cd "$(dirname "$0")" && pwd -P)
 [ -x "$d/cjt-watchdog" ] && "$d/cjt-watchdog" start
+[ -x "$d/cjt-mount" ] && "$d/cjt-mount" start        # the home shares; does nothing without a shares file
 exec "$d/cjt-execd-run" start

@@ -241,6 +241,35 @@ class Transfer(unittest.TestCase):
         self.assertIn("(only _speedtest)", out)
         self.assertTrue(os.path.isdir(os.path.join(self.home, "Transfer", "photos", "_speedtest")))
 
+    def test_one_file_of_the_locked_folder(self):
+        base = ("pull archive box-index tessonec@100.64.0.2 ~/.ssh/archive-box ~/Transfer/archive/in/box-index\n"
+                "pull archive mac tessonec@100.64.0.1 ~/.ssh/archive-box ~/Transfer/archive/mac\n")
+        self.write_routes(base + "file archive box-index box.sqlite\n")
+        code, out, err = self.run_it("pull", "archive", "box-index")
+        self.assertEqual(code, 0, err)
+        a = self.sent()
+        self.assertEqual(a[-2:], ["tessonec@100.64.0.2:box.sqlite",
+                                  os.path.join(self.home, "Transfer", "archive", "in", "box-index") + "/"])
+        self.assertIn("(file box.sqlite)", out)
+        self.assertFalse([x for x in a if x.startswith("--delete") or x.startswith("--remove")])
+        code, _, err = self.run_it("pull", "archive", "mac", "-n")      # another source still pulls its whole folder
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.sent()[-2], "tessonec@100.64.0.1:")
+        code, out, _ = self.run_it("list")
+        self.assertIn("only the file box.sqlite", out)
+        code, _, err = self.run_it("pull", "archive", "box-index", "--only", "x")
+        self.assertEqual(code, 2)
+        self.assertIn("no --only", err)
+        for bad in ("../x", "a/b", "-x", ".ssh", "a;b"):
+            self.write_routes(base + f"file archive box-index {bad}\n")
+            code, _, err = self.run_it("pull", "archive", "box-index")
+            self.assertEqual(code, 2, bad)
+            self.assertIn("one file name", err)
+        self.write_routes(base + "file archive box-index a.sqlite\nfile archive box-index b.sqlite\n")
+        code, _, err = self.run_it("pull", "archive", "box-index")
+        self.assertEqual(code, 2)
+        self.assertIn("two 'file' lines", err)
+
     def test_skip_is_per_source(self):
         self.write_routes("pull archive mac tessonec@100.64.0.1 ~/.ssh/archive-box ~/Transfer/archive/mac\n"
                           "pull archive nas tessonec@100.64.0.2 ~/.ssh/archive-box ~/Transfer/archive/nas\n"

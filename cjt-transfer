@@ -22,6 +22,8 @@
 #                                                    (exit 255), the pull uses USER@ADDRESS of the pull line (Tailscale).
 #                                                    The host key is checked under that address (HostKeyAlias), so the
 #                                                    known_hosts entry is the same either way.
+#   file    ROUTE SOURCE NAME                        pull only this one file of the source's locked folder, into DEST/
+#                                                    (e.g. one database out of a folder; no --only with it)
 #
 # The other side locks each key to one folder (authorized_keys: from=<this address>, command="rrsync -ro <folder>"),
 # so the remote path is always that folder. Fixed flags, never --delete or anything else that removes files; the
@@ -74,6 +76,7 @@ list)
   entries home | awk '{ printf "%-10s %-16s home only (%s*)\n", $2, $3, $4 }'
   entries limit | awk '{ printf "%-10s %-16s at most %s KiB/s\n", $2, $3, $4 }'
   entries lan | awk '{ printf "%-10s %-16s local %s first\n", $2, $3, $4 }'
+  entries file | awk '{ printf "%-10s %-16s only the file %s\n", $2, $3, $4 }'
   exit 0 ;;
 home)
   [ $# -eq 3 ] || die "usage: cjt-transfer home ROUTE SOURCE"
@@ -145,6 +148,12 @@ pull)
     printf '%s\n' "$lan" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' ||
       die "route '$route' source '$source': a lan address is four numbers with dots (e.g. 10.0.0.7)"
   fi
+  file=$(source_value file "$route" "$source") || exit 2
+  if [ -n "$file" ]; then
+    printf '%s\n' "$file" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' ||
+      die "route '$route' source '$source': a file line takes one file name (letters, digits, _ . -; no / and no leading . or -)"
+    [ -z "$only" ] || die "route '$route' source '$source' is one file ($file): no --only"
+  fi
   ts=${remote#*@}                           # the pull line's address: the home check and the host-key name
   set -f
   excl=
@@ -191,7 +200,8 @@ pull)
   trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; exit 130' INT TERM HUP
   from=$remote: into=$dest/
   if [ -n "$only" ]; then from=$remote:$only/ into=$dest/$only/; mkdir -p "$into" || die "cannot make $into"; fi
-  echo "START $(now) $route $source${only:+ (only $only)}${dry:+ (dry run)}${prefix:+ (home only)}${bw:+ ($bw)}$via"
+  if [ -n "$file" ]; then from=$remote:$file; fi
+  echo "START $(now) $route $source${only:+ (only $only)}${file:+ (file $file)}${dry:+ (dry run)}${prefix:+ (home only)}${bw:+ ($bw)}$via"
   # shellcheck disable=SC2086
   rsync -a -v --partial $dry $bw $excl -e "$sshe" "$from" "$into" &
   pid=$!

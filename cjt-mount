@@ -1,0 +1,160 @@
+#!/bin/sh
+# cjt-mount: keeps named network shares mounted on a Mac while it is on the home network. No AI: a loop in tmux.
+#
+#   cjt-mount status        one line per share (mounted or why not), and whether the loop runs
+#   cjt-mount check         one pass now: mount what is at home and not mounted (also right after a failure)
+#   cjt-mount loop          a pass every CJT_MOUNT_EVERY seconds (default 300): what the session runs
+#   cjt-mount start | stop  the tmux session cjt-mount that runs the loop (its own tmux server)
+#
+# Shares file: ~/.config/cjt-mount/shares (or $CJT_MOUNT_SHARES), one share per line, '#' comments:
+#   share NAME URL ADDRESS HOSTKEYNAME
+#     NAME         the share's name; it must end up at /Volumes/NAME
+#     URL          what Finder's "Connect to Server" takes, without a password, e.g. smb://user@10.0.0.7/NAME
+#     ADDRESS      the server's address on the home network (four numbers)
+#     HOSTKEYNAME  the name under which this Mac's known_hosts holds the server's ssh host key
+#
+# A pass, per share: mounted already: nothing. This Mac has no address in ADDRESS's network: away, nothing. Else the
+# server must show the ssh host key known_hosts has for it (one connection, no login, no key or password offered), so a
+# foreign network with the same numbers never gets a mount request. Then the share is mounted the way Finder does it
+# (osascript "mount volume"), with the password from the login Keychain. If the Keychain has none, macOS asks once in
+# a window: tick "Remember this password". After a failed mount the loop waits CJT_MOUNT_RETRY seconds (default 1800)
+# before the next try, so no window comes back every few minutes. Nothing is ever unmounted here.
+#
+# Start it from Terminal (or the .command login item), never from a sandboxed tool or launchd: macOS gives the home
+# network only to what Terminal starts. Log, on changes only: ~/Library/Logs/cjt-mount/cjt-mount.log.
+set -u
+
+PATH=$PATH:/opt/homebrew/bin:/usr/local/bin        # tmux, when opened as a .command with a short PATH
+SHARES=${CJT_MOUNT_SHARES:-$HOME/.config/cjt-mount/shares}
+STATE=${CJT_MOUNT_STATE:-$HOME/Library/Logs/cjt-mount}
+SSH=${CJT_MOUNT_SSH:-/usr/bin/ssh}
+OSA=${CJT_MOUNT_OSASCRIPT:-/usr/bin/osascript}
+MOUNT=${CJT_MOUNT_MOUNT:-/sbin/mount}
+IFCONFIG=${CJT_MOUNT_IFCONFIG:-/sbin/ifconfig}
+EVERY=${CJT_MOUNT_EVERY:-300}
+RETRY=${CJT_MOUNT_RETRY:-1800}
+SESSION=cjt-mount
+TMUX_CMD="tmux -L $SESSION"
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+
+say() { printf 'cjt-mount: %s\n' "$*"; }
+die() { say "$*" >&2; exit 2; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+shares() { sed -e 's/^[[:space:]]*#.*//' -e 's/[[:space:]]#[[:space:]].*//' "$SHARES" | awk '$1 == "share"'; }
+running() { $TMUX_CMD has-session -t "$SESSION" 2>/dev/null; }
+
+mounted() { "$MOUNT" 2>/dev/null | grep -qF " on /Volumes/$1 ("; }
+# on_lan ADDRESS: this Mac has an address in ADDRESS's network (its first three numbers)
+on_lan() { "$IFCONFIG" 2>/dev/null | grep -qF "inet ${1%.*}."; }
+# is_server ADDRESS HOSTKEYNAME USER: the machine at ADDRESS proves the host key known_hosts holds under HOSTKEYNAME.
+# ssh checks the key's signature before any login; with no login method allowed it then ends with "Permission
+# denied". An unknown or different key ends before that ("Host key verification failed"). Sets $why otherwise.
+is_server() {
+  why=$("$SSH" -n -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlias="$2" -o ConnectTimeout=4 \
+    -o PreferredAuthentications=none -o IdentitiesOnly=yes -o IdentityAgent=none -o LogLevel=ERROR "$3@$1" true 2>&1 |
+    tail -n 1)
+  case $why in *"Permission denied"*) return 0 ;; esac
+  [ -n "$why" ] || why="no answer"
+  return 1
+}
+recently_failed() {
+  t=$(cat "$STATE/$1.failed" 2>/dev/null) || return 1
+  case $t in '' | *[!0-9]*) return 1 ;; esac
+  [ $(($(date +%s) - t)) -lt "$RETRY" ]
+}
+# record NAME STATE: keep the share's state; a change goes to the log and the screen
+record() {
+  old=$(cat "$STATE/$1.state" 2>/dev/null) || old=
+  [ "$old" = "$2" ] && return 0
+  printf '%s\n' "$2" > "$STATE/$1.state"
+  printf '%s %s: %s\n' "$(now)" "$1" "$2" | tee -a "$STATE/cjt-mount.log"
+}
+# check_line NAME URL ADDRESS HOSTKEYNAME EXTRA: sets $bad when the line is not a share line
+check_line() {
+  bad=
+  [ -n "$4" ] && [ -z "$5" ] || { bad="a share line has 4 fields: NAME URL ADDRESS HOSTKEYNAME"; return 1; }
+  printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' || { bad="not a share name: $1"; return 1; }
+  printf '%s\n' "$2" | grep -Eq '^(smb|afp|nfs)://[A-Za-z0-9._@/-]+$' ||
+    { bad="$1: the URL is smb://user@address/share, with no password"; return 1; }
+  case $2 in */"$1") ;; *) bad="$1: the URL must end in /$1 (macOS mounts it at /Volumes/$1)"; return 1 ;; esac
+  printf '%s\n' "$3" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || { bad="$1: the address is four numbers"; return 1; }
+  printf '%s\n' "$4" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || { bad="$1: not a host key name: $4"; return 1; }
+}
+
+# pass [force]: one look at every share; `force` tries again even right after a failure
+pass() {
+  mkdir -p "$STATE" || die "cannot make $STATE"
+  shares | while read -r _ name url addr hk extra; do
+    if ! check_line "${name:-}" "${url:-}" "${addr:-}" "${hk:-}" "${extra:-}"; then
+      say "skipped: $bad" >&2
+      continue
+    fi
+    user=${url#*://}
+    case $user in *@*) user=${user%%@*} ;; *) user=$(id -un) ;; esac
+    if mounted "$name"; then
+      rm -f "$STATE/$name.failed"
+      st="mounted at /Volumes/$name"
+    elif ! on_lan "$addr"; then
+      st="away: this Mac has no address in ${addr%.*}.*"
+    elif ! is_server "$addr" "$hk" "$user"; then
+      st="not mounted: $addr does not show the host key known for $hk ($why)"
+    elif [ -z "${1:-}" ] && recently_failed "$name"; then
+      continue                                        # the failure is on record; the next try comes after RETRY
+    else
+      out=$("$OSA" -e "mount volume \"$url\"" </dev/null 2>&1 | tail -n 1)
+      if mounted "$name"; then
+        rm -f "$STATE/$name.failed"
+        st="mounted at /Volumes/$name"
+      else
+        date +%s > "$STATE/$name.failed"
+        st="not mounted: the mount did not give /Volumes/$name (${out:-no message}); next try in $((RETRY / 60)) min, or cjt-mount check"
+      fi
+    fi
+    record "$name" "$st"
+  done
+  now > "$STATE/pass"
+}
+
+case ${1:-help} in
+  check | loop | status)
+    [ -r "$SHARES" ] || die "no shares file ($SHARES): nothing to mount on this machine" ;;
+esac
+
+case ${1:-help} in
+  check)
+    pass force
+    all=0
+    for n in $(shares | awk '{ print $2 }'); do
+      printf '%s: %s\n' "$n" "$(cat "$STATE/$n.state" 2>/dev/null || echo "not looked at (a bad line?)")"
+      mounted "$n" || all=1
+    done
+    exit $all ;;
+  loop)
+    n=0                                               # CJT_MOUNT_PASSES=N ends the loop after N passes (tests)
+    while :; do
+      pass
+      n=$((n + 1))
+      [ "${CJT_MOUNT_PASSES:-0}" -eq "$n" ] && break
+      sleep "$EVERY"
+    done ;;
+  status)
+    all=0
+    for n in $(shares | awk '{ print $2 }'); do
+      if mounted "$n"; then echo "$n: mounted at /Volumes/$n"
+      else all=1; echo "$n: $(cat "$STATE/$n.state" 2>/dev/null || echo "not mounted (no pass yet)")"; fi
+    done
+    if running; then say "the loop runs (tmux session $SESSION; last pass $(cat "$STATE/pass" 2>/dev/null || echo never))"
+    else say "the loop does not run (cjt-mount start, from Terminal)"; fi
+    exit $all ;;
+  start)
+    command -v tmux >/dev/null || { say "tmux is not installed"; exit 1; }
+    [ -r "$SHARES" ] || { say "no shares file ($SHARES): nothing to do here"; exit 0; }
+    if running; then say "already running"; exit 0; fi
+    $TMUX_CMD new-session -d -s "$SESSION" "$HERE/cjt-mount loop"
+    say "started: tmux session $SESSION (log: $STATE/cjt-mount.log)" ;;
+  stop)
+    if running; then $TMUX_CMD kill-session -t "$SESSION"; say "stopped (mounted shares stay mounted)"
+    else say "not running"; fi ;;
+  *)
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
