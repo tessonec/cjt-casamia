@@ -453,6 +453,146 @@ def parse_copy(cmd):
     return pos[:-1], host, dest, opts
 
 
+# ---------------------------------------------------------------- JSON-RPC reads of a chain node (owner, 16 Dec 2026)
+# Item 120, the owner's "120: yes" (16 Dec 11:47Z): on the hosts named in rpc_read_hosts, a `curl` that posts
+# JSON-RPC to the node on 127.0.0.1 runs without his OK when every method in it only reads. Sending transactions
+# (eth_send*), signing, accounts, admin, debug, miner, engine, txpool and trace methods are not on the list, so such a
+# command is held as before. The list is exact: a method not named here waits for the owner.
+RPC_READ_METHODS = {
+    "eth_blockNumber", "eth_syncing", "eth_chainId", "eth_protocolVersion", "eth_gasPrice",
+    "eth_maxPriorityFeePerGas", "eth_blobBaseFee", "eth_feeHistory",
+    "eth_getBalance", "eth_getCode", "eth_getStorageAt", "eth_getTransactionCount", "eth_getProof",
+    "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts",
+    "eth_getBlockTransactionCountByNumber", "eth_getBlockTransactionCountByHash",
+    "eth_getUncleCountByBlockNumber", "eth_getUncleCountByBlockHash",
+    "eth_getUncleByBlockNumberAndIndex", "eth_getUncleByBlockHashAndIndex",
+    "eth_getTransactionByHash", "eth_getTransactionByBlockNumberAndIndex", "eth_getTransactionByBlockHashAndIndex",
+    "eth_getTransactionReceipt", "eth_call", "eth_estimateGas", "eth_createAccessList", "eth_getLogs",
+    "net_version", "net_listening", "net_peerCount",
+    "web3_clientVersion", "web3_sha3",
+}
+RPC_BATCH_MAX = 100
+RPC_URL_RE = re.compile(r"^http://127\.0\.0\.1:([0-9]{1,5})/?$")
+RPC_FLAG_LETTERS = set("sSfig")                       # silent, show-error, fail, include headers, no URL globbing
+RPC_FLAGS_LONG = {"--silent", "--show-error", "--fail", "--include", "--globoff"}
+RPC_VALUED = {"-m": "time", "--max-time": "time", "--connect-timeout": "time", "-H": "header", "--header": "header",
+              "-X": "method", "--request": "method", "-d": "data", "--data": "data", "--data-raw": "data",
+              "--data-binary": "data", "--json": "data"}
+RPC_SECONDS_RE = re.compile(r"^[0-9]{1,4}(\.[0-9]{1,3})?$")
+RPC_HEADER_RE = re.compile(r"^(content-type|accept)\s*:\s*application/json\s*$", re.I)
+
+
+def curl_sends(args):
+    """True if curl arguments send data or use a writing method: -d, -F, -T, --data*, --form*, --upload-file, --json,
+    -X/--request POST, PUT, PATCH or DELETE, also inside a cluster of short options (`-sd`, `-sXPOST`). Cautious: an
+    attached value made only of letters that holds d, F or T (`-odata`) counts as sending too."""
+    for i, a in enumerate(args):
+        if a in ("-d", "-F", "-T") or a.startswith(("--data", "--form", "--upload-file", "--json", "-d", "-F", "-T")):
+            return True
+        meth = args[i + 1] if a in ("-X", "--request") and i + 1 < len(args) else \
+            a[2:] if a.startswith("-X") else a.split("=", 1)[1] if a.startswith("--request=") else ""
+        if re.fullmatch(r"-[A-Za-z]{2,}", a) and not a.startswith("-X"):
+            letters = a[1:]
+            if set(letters) & set("dFT"):
+                return True
+            if "X" in letters:
+                rest = letters[letters.index("X") + 1:]
+                meth = rest or (args[i + 1] if i + 1 < len(args) else "")
+        if meth.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+            return True
+    return False
+
+
+def rpc_methods(body):
+    """The methods of a JSON-RPC body (one call or a batch), or Refused. Duplicate keys are refused: a node that reads
+    the first "method" while this reads the last would run a method nobody checked."""
+    def no_dups(pairs):
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise Refused("send", "JSON-RPC body with a key given twice")
+        return dict(pairs)
+    try:
+        doc = json.loads(body, object_pairs_hook=no_dups)
+    except ValueError as e:
+        raise Refused("send", f"JSON-RPC body is not JSON ({e})")
+    calls = doc if isinstance(doc, list) else [doc]
+    if not calls or len(calls) > RPC_BATCH_MAX:
+        raise Refused("send", f"JSON-RPC batch of 1 to {RPC_BATCH_MAX} calls")
+    methods = []
+    for c in calls:
+        if not isinstance(c, dict) or not isinstance(c.get("method"), str):
+            raise Refused("send", "JSON-RPC call without a method")
+        methods.append(c["method"])
+    return methods
+
+
+def parse_rpc_read(cmd):
+    """None if the command is not a curl that posts to 127.0.0.1; else the curl arguments to run (without a shell),
+    or Refused.
+
+    Only `curl [-sSfig] [-m N] [--connect-timeout N] [-H 'content-type: application/json'] [-X POST]
+    -d '<JSON-RPC>' http://127.0.0.1:<port>[/]`, alone: one body, written out (no @file), one URL, and every method in
+    RPC_READ_METHODS. Any other option (-o, -K, -x, --unix-socket, -u ...) is refused. A curl to 127.0.0.1 without a
+    body (a GET of the beacon API) is not this rule's: None, and the run rules apply as before."""
+    try:
+        tokens = lex(cmd)
+    except Refused:
+        return None
+    if not tokens or os.path.basename(tokens[0]) != "curl":
+        return None
+    args = tokens[1:]
+    if not curl_sends(args) or not any("127.0.0.1" in a or "localhost" in a for a in args):
+        return None
+    if tokens[0] != "curl":
+        raise Refused("send", "a JSON-RPC read: write curl by name, not by path")
+    if any(is_op(t) for t in tokens) or "`" in cmd or "$" in cmd:
+        raise Refused("send", "a JSON-RPC read runs only as one plain curl command (no ; | & > < $ or backticks)")
+    out, bodies, urls, i = [], [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a in RPC_FLAGS_LONG or (re.fullmatch(r"-[A-Za-z]+", a) and set(a[1:]) <= RPC_FLAG_LETTERS):
+            out.append(a)
+            i += 1
+            continue
+        if a in RPC_VALUED:
+            opt, val = a, (args[i + 1] if i + 1 < len(args) else None)
+            i += 2
+        elif a[:2] in ("-m", "-H", "-X", "-d") and len(a) > 2:      # a short option with its value attached
+            opt, val = a[:2], a[2:]
+            i += 1
+        elif not a.startswith("-"):
+            urls.append(a)
+            out.append(a)
+            i += 1
+            continue
+        else:
+            raise Refused("send", f"curl option {a!r} is not allowed in a JSON-RPC read")
+        kind = RPC_VALUED[opt]
+        if val is None:
+            raise Refused("send", f"curl {opt} needs a value")
+        if kind == "time" and not RPC_SECONDS_RE.match(val):
+            raise Refused("send", f"curl {opt} {val!r}: a number of seconds")
+        if kind == "header" and not RPC_HEADER_RE.match(val):
+            raise Refused("send", f"curl header {val!r}: only 'content-type: application/json' (or accept:)")
+        if kind == "method" and val != "POST":
+            raise Refused("send", f"curl -X {val}: a JSON-RPC read is a POST")
+        if kind == "data":
+            if val.startswith("@"):
+                raise Refused("send", "curl -d: the JSON-RPC body written out, not read from a file")
+            bodies.append(val)
+            opt = "--json" if opt == "--json" else "--data-binary"     # sent exactly as checked
+        out += [opt, val]
+    if len(bodies) != 1:
+        raise Refused("send", "a JSON-RPC read sends exactly one body")
+    m = RPC_URL_RE.match(urls[0]) if len(urls) == 1 else None
+    if not m or not 0 < int(m.group(1)) < 65536:
+        raise Refused("send", "a JSON-RPC read goes to one URL, http://127.0.0.1:<port>")
+    bad = sorted({x for x in rpc_methods(bodies[0]) if x not in RPC_READ_METHODS})
+    if bad:
+        raise Refused("send", f"JSON-RPC method {', '.join(bad)} is not a read (held for the owner)")
+    return ["curl", "-q"] + out          # -q first: no ~/.curlrc, so no option the check has not seen
+
+
 def check_segment(words, depth, holds=NO_HOLDS):
     bare = strip_words(words)
     if bare and os.path.basename(bare[0]) in PREFIXES:
@@ -511,14 +651,8 @@ def check_segment(words, depth, holds=NO_HOLDS):
         raise Refused("push", f"'{name}' publish")
     if name in SEND:
         raise Refused("send", f"'{name}'")
-    if name == "curl":
-        for i, a in enumerate(args):
-            if a in ("-d", "-F", "-T") or a.startswith(("--data", "--form", "--upload-file", "--json", "-d", "-F", "-T")):
-                raise Refused("send", "'curl' sending data")
-            meth = args[i + 1] if a in ("-X", "--request") and i + 1 < len(args) else \
-                a[2:] if a.startswith("-X") else a.split("=", 1)[1] if a.startswith("--request=") else ""
-            if meth.upper() in ("POST", "PUT", "PATCH", "DELETE"):
-                raise Refused("send", f"'curl -X {meth.upper()}'")
+    if name == "curl" and curl_sends(args):     # 16 Dec: also `-sd`, `-sXPOST` (short options run together)
+        raise Refused("send", "'curl' sending data")
     if name == "wget" and any(a.startswith(("--post-data", "--post-file", "--method", "--body-data", "--body-file"))
                               for a in args):
         raise Refused("send", "'wget' sending data")
@@ -878,6 +1012,9 @@ class Bridge:
         self.rsync = expand(c.get("rsync", "/usr/bin/rsync"))
         self.key_dir = expand(c.get("key_dir", "~/.ssh"))   # a copy may not hold a hard link to a file here
         self.held_hosts = set(c.get("held_hosts", []))      # remote.toml names: every command there waits for an OK
+        # JSON-RPC reads of the host's own node (owner, 16 Dec 2026, item 120): remote.toml names where a curl that
+        # posts only RPC_READ_METHODS to http://127.0.0.1:<port> runs without his OK, as a read (no shell)
+        self.rpc_read_hosts = set(c.get("rpc_read_hosts", []))
         # Named pushes of a repository above the worker's folder (7 Dec: one worker pushes the shared repository for
         # the workers nested in it): worker -> [{repo, url, branches}]. Only that repository (named with -C), only that
         # URL, only those branches; no tags, no force. A read or run grant on the URL's host is needed too.
@@ -1470,7 +1607,21 @@ class Bridge:
             self.to_owner(sp, rid, worker, host, mode, check, meta, cmd, data, start,
                           Refused("held host", f"every command on {h['name']} waits for the owner's OK"))
             return
-        if mode == "read":
+        rpc = rpc_why = None
+        if approved_by is None and not h["local"] and h["name"] in self.rpc_read_hosts:
+            try:
+                rpc = parse_rpc_read(cmd)
+            except Refused as e:
+                rpc_why = e
+        if rpc is not None:
+            # a read of the node with either grant: run without a shell, through the host's wrapper, never detached
+            mode, check, argv_read = "read", f"{check}; rpc read", rpc
+        elif rpc_why is not None:
+            if mode == "read":
+                raise rpc_why
+            self.to_owner(sp, rid, worker, host, mode, check, meta, cmd, data, start, rpc_why)
+            return
+        elif mode == "read":
             try:
                 argv_read = check_read(cmd)
             except Refused as e:
@@ -2359,7 +2510,10 @@ def main():
                           "relays": [dict(p, identity=os.path.basename(p["identity"])) for p in b.relays.values()],
                           "relays_not_in_remote_toml": sorted({h for k in b.relays for h in k} - set(hosts)),
                           "held_hosts": sorted(b.held_hosts),
-                          "held_hosts_not_in_remote_toml": sorted(b.held_hosts - set(hosts))}, indent=1))
+                          "held_hosts_not_in_remote_toml": sorted(b.held_hosts - set(hosts)),
+                          "rpc_read_hosts": sorted(b.rpc_read_hosts),
+                          "rpc_read_methods": sorted(RPC_READ_METHODS),
+                          "rpc_read_hosts_not_in_remote_toml": sorted(b.rpc_read_hosts - set(hosts))}, indent=1))
         sys.exit(1 if err else 0)
     else:
         b.serve(once=a.once)

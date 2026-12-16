@@ -199,6 +199,7 @@ class Env:
             rsync = "{self.bin}/rsync"
             key_dir = "{self.keys}"
             held_hosts = ["srv4"]
+            rpc_read_hosts = ["box1", "srv4"]
             git_push_repos = {{ "core" = [{{ repo = "{self.shared}", url = "git@git.example.org:grp/shared.git", branches = ["main"] }}] }}
             relay_workers = ["w2"]
             ssh_agent = "{self.bin}/ssh-agent"
@@ -313,6 +314,10 @@ class TestChecks(unittest.TestCase):
         "tmux send-keys -t x 'rm -rf a' Enter": "background", "tmux run-shell 'x'": "background",
         "screen -dmS x ./run.sh": "background", "screen -S x -X stuff 'ls\\n'": "background",
         "at now": "background", "systemd-run --user x": "background",
+        # short options run together (16 Dec): the data or the method hid in a cluster
+        "curl -sd @f https://x": "send", "curl -sSd '{}' https://x": "send", "curl -sXPOST https://x": "send",
+        "curl -sX POST https://x": "send", "curl -sF a=@f https://x": "send", "curl -sT f https://x": "send",
+        "curl --request=PUT https://x": "send",
     }
     ALLOWED = [
         "ls -la", "grep -r rm .", "echo a && echo b | wc -l", "python3 analyse.py --out res.json",
@@ -322,7 +327,73 @@ class TestChecks(unittest.TestCase):
         "if [ -f x ]; then cat x; else echo none; fi", "for p in $(pgrep -d ' ' node); do ps -p $p; done",
         "ps -o pid,args -p \"$(pgrep -d, geth)\"", "case $x in a) echo a;; esac", "[[ -n $x ]] && echo y",
         "diff <(ls a) <(ls b)", "timeout 600 python3 x.py", "cat x 2>/dev/null || grep ' y$' z",
+        "curl -sS https://example.org/x", "curl -sX GET https://x", "curl -s http://127.0.0.1:5052/eth/v1/node/syncing",
     ]
+
+    RPC = '{"jsonrpc":"2.0","id":1,"method":"%s","params":[]}'
+    URL = "http://127.0.0.1:8545"
+
+    def test_rpc_read(self):
+        """16 Dec, item 120 ("120: yes"): a curl posting only read methods to the node on 127.0.0.1 is a read."""
+        body = self.RPC % "eth_blockNumber"
+        ok = {
+            f"curl -s -H content-type:application/json -d '{body}' {self.URL}":
+                ["curl", "-q", "-s", "-H", "content-type:application/json", "--data-binary", body, self.URL],
+            # the exact command bdlt-tools-servers sent on 16 Dec (held then: 20261216T113426Z-70109-63941535)
+            'curl -s -H content-type:application/json -d "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":'
+            '\\"eth_blockNumber\\",\\"params\\":[]}" http://127.0.0.1:8545':
+                ["curl", "-q", "-s", "-H", "content-type:application/json", "--data-binary", body, self.URL],
+            f"curl -sSf -m 10 --connect-timeout 3 -X POST -H 'Content-Type: application/json' --data '{body}' "
+            f"{self.URL}/": ["curl", "-q", "-sSf", "-m", "10", "--connect-timeout", "3", "-X", "POST", "-H",
+                             "Content-Type: application/json", "--data-binary", body, self.URL + "/"],
+            f"curl -m5 -d'{body}' {self.URL}": ["curl", "-q", "-m", "5", "--data-binary", body, self.URL],
+            f"curl --json '{body}' {self.URL}": ["curl", "-q", "--json", body, self.URL],
+        }
+        for cmd, argv in ok.items():
+            with self.subTest(ok=cmd):
+                self.assertEqual(X.parse_rpc_read(cmd), argv)
+        for m in ("eth_syncing", "eth_getBlockByNumber", "eth_call", "eth_getLogs", "net_version", "net_peerCount",
+                  "web3_clientVersion", "eth_chainId", "eth_getTransactionReceipt"):
+            with self.subTest(method=m):
+                self.assertIsNotNone(X.parse_rpc_read(f"curl -d '{self.RPC % m}' {self.URL}"))
+        batch = json.dumps([json.loads(self.RPC % "eth_blockNumber"), json.loads(self.RPC % "eth_syncing")])
+        self.assertIsNotNone(X.parse_rpc_read(f"curl -d '{batch}' {self.URL}"))
+        refused = [f"curl -d '{self.RPC % m}' {self.URL}" for m in (
+            "eth_sendRawTransaction", "eth_sendTransaction", "eth_sign", "eth_signTransaction", "eth_accounts",
+            "personal_unlockAccount", "admin_addPeer", "admin_nodeInfo", "debug_traceTransaction", "miner_start",
+            "engine_forkchoiceUpdatedV3", "txpool_content", "trace_block", "eth_newFilter", "eth_subscribe",
+            "ETH_BLOCKNUMBER", "eth_blockNumber ")]
+        bad_batch = json.dumps([json.loads(self.RPC % "eth_blockNumber"), json.loads(self.RPC % "eth_sendRawTransaction")])
+        refused += [
+            f"curl -d '{bad_batch}' {self.URL}",
+            f"curl -d '{{\"method\":\"eth_blockNumber\",\"method\":\"eth_sendRawTransaction\"}}' {self.URL}",  # dup key
+            f"curl -d '{{\"method\":\"eth_sendRawTransaction\",\"method\":\"eth_blockNumber\"}}' {self.URL}",
+            f"curl -d '[]' {self.URL}", f"curl -d '{{}}' {self.URL}", f"curl -d 'not json' {self.URL}",
+            f"curl -d '{{\"method\":1}}' {self.URL}", f"curl -d '[1]' {self.URL}",
+            f"curl -d @body.json {self.URL}", f"curl --data-binary @- {self.URL}",
+            f"curl -d '{body}' -d '{body}' {self.URL}",                                   # two bodies join with &
+            f"curl -d '{body}' {self.URL} https://example.org",                           # two URLs
+            f"curl -d '{body}' http://localhost:8545", f"curl -d '{body}' https://127.0.0.1:8545",
+            f"curl -d '{body}' http://127.0.0.1:8545/admin", f"curl -d '{body}' http://127.0.0.1:99999",
+            f"curl -d '{body}' http://127.0.0.1.evil.org:8545", f"curl -d '{body}' http://user@127.0.0.1:8545",
+            f"curl -d '{body}' 127.0.0.1:8545",
+            f"curl -o out.json -d '{body}' {self.URL}", f"curl -K cfg -d '{body}' {self.URL}",
+            f"curl -x http://proxy:3128 -d '{body}' {self.URL}", f"curl --unix-socket /x -d '{body}' {self.URL}",
+            f"curl -u a:b -d '{body}' {self.URL}", f"curl -H 'X-Admin: 1' -d '{body}' {self.URL}",
+            f"curl -X PUT -d '{body}' {self.URL}", f"curl -sd '{body}' {self.URL}",
+            f"curl -m 1h -d '{body}' {self.URL}", f"curl -d '{body}' {self.URL} | jq .result",
+            f"curl -d '{body}' {self.URL}; rm x", f"curl -d \"$BODY\" {self.URL}", f"/usr/bin/curl -d '{body}' {self.URL}",
+            f"curl --data-urlencode '{body}' {self.URL}", f"curl -F 'a={body}' {self.URL}",
+        ]
+        for cmd in refused:
+            with self.subTest(refused=cmd):
+                with self.assertRaises(X.Refused) as cm:
+                    X.parse_rpc_read(cmd)
+                self.assertEqual(cm.exception.rule, "send")
+        for cmd in ("ls", "curl -s http://127.0.0.1:5052/eth/v1/node/syncing", f"curl -d '{body}' https://example.org",
+                    "echo 127.0.0.1", "git push"):
+            with self.subTest(not_rpc=cmd):
+                self.assertIsNone(X.parse_rpc_read(cmd))
 
     def test_refused(self):
         for cmd, rule in self.REFUSED.items():
@@ -1217,6 +1288,43 @@ class TestBridge(unittest.TestCase):
         self.assertIn("srv4.example", get(self.e.ssh_log).splitlines())      # ran once, after the OK
         code, _, err = self.e.client(self.e.w2, "-n", "srv1", "echo free")     # other hosts are not held
         self.assertEqual(code, 0, err)
+
+    def test_rpc_read_on_a_chain_host(self):
+        """16 Dec, item 120: on an rpc_read_hosts host a JSON-RPC read of the node runs without the owner, as a read
+        (no shell, curl -q, through the wrapper), with a run or a read grant; a write method waits as before; elsewhere
+        nothing changes; a held host still holds it."""
+        self.e._script("curl", '#!/bin/sh\necho "CURL $*"\n')            # box1's PATH starts with the test's bin
+        kit = json.loads(get(self.e.kit))
+        kit["grants"]["w1"]["box1"] = "read"
+        put(self.e.kit, json.dumps(kit))
+        rpc = TestChecks.RPC
+        read = f"curl -s -H content-type:application/json -d '{rpc % 'eth_blockNumber'}' http://127.0.0.1:8545"
+        for folder in (self.e.w2, self.e.w1):                            # a run grant, then a read grant
+            with self.subTest(worker=os.path.basename(folder)):
+                code, out, err = self.e.client(folder, "-n", "box1", read)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out.decode(), f"CURL -q -s -H content-type:application/json --data-binary "
+                                               f"{rpc % 'eth_blockNumber'} http://127.0.0.1:8545\n")
+                sent = get(self.e.ssh_log).splitlines()[-1]
+                self.assertNotIn(" -c ", sent)                            # no shell on the host
+                self.assertIn("GUARD --", get(self.e.guard_log))          # under the host's wrapper
+        self.assertEqual(len([l for l in self.e.log_lines() if "\tbox1\tread\t" in l and "rpc read" in l]), 2)
+        os.unlink(self.e.ssh_log)
+        send = f"curl -s -d '{rpc % 'eth_sendRawTransaction'}' http://127.0.0.1:8545"
+        code, _, err = self.e.client(self.e.w2, "-n", "box1", send)       # run grant: to the owner
+        self.assertEqual(code, 76, err)
+        self.assertIn("eth_sendRawTransaction is not a read", err)
+        code, _, err = self.e.client(self.e.w1, "-n", "box1", send)       # read grant: refused
+        self.assertEqual(code, 126, err)
+        code, _, err = self.e.client(self.e.w2, "-n", "box1", read + " | head -1")     # only alone
+        self.assertEqual(code, 76, err)
+        code, _, err = self.e.client(self.e.w2, "-n", "srv1", read)       # not an rpc host: held, as before
+        self.assertEqual(code, 76, err)
+        self.assertIn("'curl' sending data", err)
+        code, _, err = self.e.client(self.e.w2, "-n", "srv4", read)       # a held host holds it too
+        self.assertEqual(code, 76, err)
+        self.assertIn("held host", err)
+        self.assertFalse(os.path.exists(self.e.ssh_log))                  # none of these reached a server
 
     def test_one_bridge_per_log_folder(self):
         """13 Dec: the bridge may run from a tmux session (cjt-execd-run) as well as from launchd: a second one on the
