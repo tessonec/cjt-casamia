@@ -24,10 +24,16 @@
 #                                                    known_hosts entry is the same either way.
 #   file    ROUTE SOURCE NAME                        pull only this one file of the source's locked folder, into DEST/
 #                                                    (e.g. one database out of a folder; no --only with it)
+#   keep    ROUTE SOURCE                             add only: a file DEST already has is never touched, even if it
+#                                                    differs (--ignore-existing); a cut copy waits in .cjt-transfer-partial/
+#                                                    (--partial-dir), never as a short file under its own name. With it,
+#                                                    DEST may be any folder in the home that does not start with a dot.
 #
+# DEST is the rest of the pull line, so it may hold single spaces (e.g. a folder named "photos (2026)").
 # The other side locks each key to one folder (authorized_keys: from=<this address>, command="rrsync -ro <folder>"),
 # so the remote path is always that folder. Fixed flags, never --delete or anything else that removes files; the
-# destination is under ~/Transfer/ or ~/Archive/. Sums are checked afterwards by the route's owner, by script.
+# destination is under ~/Transfer/ or ~/Archive/ (or, for a keep source, elsewhere in the home). Sums are checked
+# afterwards by the route's owner, by script.
 # POSIX sh (BusyBox on the NAS boxes). No host names here: they live only in each machine's routes file.
 set -u
 ROUTES=${CJT_TRANSFER_ROUTES:-$HOME/.config/cjt-transfer/routes}
@@ -72,7 +78,9 @@ esac
 
 case ${1:-} in
 list)
-  entries pull | awk '{ printf "%-10s %-16s from %s into %s\n", $2, $3, $4, $6 }'
+  entries pull | awk '{ d = $6; for (i = 7; i <= NF; i++) d = d " " $i
+                        printf "%-10s %-16s from %s into %s\n", $2, $3, $4, d }'
+  entries keep | awk '{ printf "%-10s %-16s add only (keeps what is there)\n", $2, $3 }'
   entries home | awk '{ printf "%-10s %-16s home only (%s*)\n", $2, $3, $4 }'
   entries limit | awk '{ printf "%-10s %-16s at most %s KiB/s\n", $2, $3, $4 }'
   entries lan | awk '{ printf "%-10s %-16s local %s first\n", $2, $3, $4 }'
@@ -121,14 +129,25 @@ pull)
   set -f
   set -- $line
   set +f
-  [ $# -eq 6 ] || die "route '$route' source '$source': a pull line has 6 fields"
-  remote=$4 key=$5 dest=$6
+  [ $# -ge 6 ] || die "route '$route' source '$source': a pull line has 6 fields (DEST may hold spaces)"
+  remote=$4 key=$5
+  # DEST: the rest of the line after five fields, inner spaces kept as written
+  w='[^[:space:]][^[:space:]]*[[:space:]][[:space:]]*'
+  dest=$(printf '%s\n' "$line" | sed -e 's/^[[:space:]]*//' -e "s/^$w$w$w$w$w//" -e 's/[[:space:]]*$//')
+  printf '%s\n' "$dest" | grep -q '[[:cntrl:]]' && die "route '$route': a control character in the destination"
+  case $dest in *"  "*) die "route '$route': two spaces in a row in the destination" ;; esac
+  keep=$(entries keep | awk -v r="$route" -v s="$source" '$2 == r && $3 == s { n++ } END { print n + 0 }')
+  [ "$keep" -le 1 ] || die "route '$route' source '$source': two 'keep' lines"
+  [ "$(entries keep | awk -v r="$route" -v s="$source" '$2 == r && $3 == s && NF != 3' | wc -l)" -eq 0 ] ||
+    die "route '$route' source '$source': a keep line is just 'keep ROUTE SOURCE'"
   case $key in "~/"*) key=$HOME/${key#"~/"} ;; esac
   case $dest in "~/"*) dest=$HOME/${dest#"~/"} ;; esac
   case $remote in *@*) ;; *) die "route '$route': the source must be USER@ADDRESS" ;; esac
   case $remote in *:* | *" "* | -*) die "route '$route': a plain USER@ADDRESS (the folder is the other side's lock)" ;; esac
   case $dest in
     "$HOME"/Transfer/?* | "$HOME"/Archive/?*) ;;
+    "$HOME"/[!.]?*) [ "$keep" -eq 1 ] ||
+      die "route '$route': outside ~/Transfer/ and ~/Archive/ only for a source with a keep line (add only) ($dest)" ;;
     *) die "route '$route': the destination must be under ~/Transfer/ or ~/Archive/ ($dest)" ;;
   esac
   case /$dest/ in */../* | */./*) die "route '$route': no . or .. in the destination" ;; esac
@@ -201,9 +220,11 @@ pull)
   from=$remote: into=$dest/
   if [ -n "$only" ]; then from=$remote:$only/ into=$dest/$only/; mkdir -p "$into" || die "cannot make $into"; fi
   if [ -n "$file" ]; then from=$remote:$file; fi
-  echo "START $(now) $route $source${only:+ (only $only)}${file:+ (file $file)}${dry:+ (dry run)}${prefix:+ (home only)}${bw:+ ($bw)}$via"
+  part=--partial adds=
+  if [ "$keep" -eq 1 ]; then part=--partial-dir=.cjt-transfer-partial adds=--ignore-existing; fi
+  echo "START $(now) $route $source${only:+ (only $only)}${file:+ (file $file)}${dry:+ (dry run)}${adds:+ (add only)}${prefix:+ (home only)}${bw:+ ($bw)}$via"
   # shellcheck disable=SC2086
-  rsync -a -v --partial $dry $bw $excl -e "$sshe" "$from" "$into" &
+  rsync -a -v $part $adds $dry $bw $excl -e "$sshe" "$from" "$into" &
   pid=$!
   left=
   if [ -n "$prefix" ]; then

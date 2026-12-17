@@ -270,6 +270,55 @@ class Transfer(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("two 'file' lines", err)
 
+    def test_keep_adds_only_and_may_land_in_a_named_home_folder(self):
+        """17 Dec (a photo batch box to box): a keep source never touches a file that is there (--ignore-existing), keeps
+        a cut file aside (--partial-dir, not --partial), and may land outside ~/Transfer and ~/Archive, in a home folder
+        whose name has spaces; without keep that stays refused, and a hidden folder always is."""
+        dest = "~/Photos/event-drive (Photos - Event)"
+        base = (f"pull archive nas-batch tessonec@100.64.0.2 ~/.ssh/archive-box   {dest}   # the folder of the batch\n"
+                "pull archive mac tessonec@100.64.0.1 ~/.ssh/archive-box ~/Transfer/archive/mac\n")
+        self.write_routes(base + "keep archive nas-batch\n")
+        code, out, err = self.run_it("pull", "archive", "nas-batch", "-n")
+        self.assertEqual(code, 0, err)
+        a = self.sent()
+        self.assertIn("--ignore-existing", a)
+        self.assertIn("--partial-dir=.cjt-transfer-partial", a)
+        self.assertNotIn("--partial", a)
+        self.assertFalse([x for x in a if x.startswith("--delete") or x.startswith("--remove")])
+        self.assertEqual(a[-2:], ["tessonec@100.64.0.2:",
+                                  os.path.join(self.home, "Photos", "event-drive (Photos - Event)") + "/"])
+        self.assertIn("(add only)", out)
+        code, out, _ = self.run_it("list")
+        self.assertIn("into ~/Photos/event-drive (Photos - Event)", out)
+        self.assertIn("add only", out)
+        code, _, err = self.run_it("pull", "archive", "mac", "-n")       # another source: as before
+        self.assertEqual(code, 0, err)
+        self.assertIn("--partial", self.sent())
+        self.assertNotIn("--ignore-existing", self.sent())
+        cases = [
+            ("", "only for a source with a keep line"),                                 # no keep: refused there
+            ("keep archive nas-batch\nkeep archive nas-batch\n", "two 'keep' lines"),
+            ("keep archive nas-batch yes\n", "just 'keep ROUTE SOURCE'"),
+        ]
+        for extra, why in cases:
+            with self.subTest(extra=extra):
+                if os.path.exists(self.args):
+                    os.remove(self.args)
+                self.write_routes(base + extra)
+                code, _, err = self.run_it("pull", "archive", "nas-batch", "-n")
+                self.assertEqual(code, 2, err)
+                self.assertIn(why, err)
+                self.assertFalse(os.path.exists(self.args), "rsync ran")
+        for bad, why in (("~/.ssh/x", "under ~/Transfer/"), ("~/Photos/../.ssh", "no . or .."), ("/tmp/x y", "under ~/Transfer/"),
+                         ("~/a  b", "two spaces")):
+            with self.subTest(bad=bad):
+                self.write_routes(f"pull archive nas-batch tessonec@100.64.0.2 ~/.ssh/archive-box {bad}\n"
+                                  "keep archive nas-batch\n")
+                code, _, err = self.run_it("pull", "archive", "nas-batch", "-n")
+                self.assertEqual(code, 2, err)
+                self.assertIn(why, err)
+                self.assertFalse(os.path.exists(self.args), "rsync ran")
+
     def test_skip_is_per_source(self):
         self.write_routes("pull archive mac tessonec@100.64.0.1 ~/.ssh/archive-box ~/Transfer/archive/mac\n"
                           "pull archive nas tessonec@100.64.0.2 ~/.ssh/archive-box ~/Transfer/archive/nas\n"

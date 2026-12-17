@@ -237,6 +237,10 @@ class Env:
             program = "chmod"
             hosts = ["srv1"]
             outside = ["/work/srv1/"]
+            [[exact_run]]
+            worker = "w2"
+            hosts = ["box1", "srv4"]
+            command = "sudo -n /usr/local/bin/stack rebuild app"
             """))
         self.ssh_log = os.path.join(r, "ssh.log")
         self.guard_log = os.path.join(r, "guard.log")
@@ -1324,6 +1328,38 @@ class TestBridge(unittest.TestCase):
         code, _, err = self.e.client(self.e.w2, "-n", "srv4", read)       # a held host holds it too
         self.assertEqual(code, 76, err)
         self.assertIn("held host", err)
+        self.assertFalse(os.path.exists(self.e.ssh_log))                  # none of these reached a server
+
+    def test_exact_line_runs_without_the_owner(self):
+        """17 Dec (the owner: container rebuilds need not wait for him): an exact_run line runs unheld for its worker on
+        its hosts, with a run grant, through the wrapper; any other text, worker, grant or host waits or is refused as
+        before; a held host still holds it."""
+        self.e._script("sudo", '#!/bin/sh\necho "SUDO $*"\n')            # box1's PATH starts with the test's bin
+        line = "sudo -n /usr/local/bin/stack rebuild app"
+        code, out, err = self.e.client(self.e.w2, "-n", "box1", line)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.decode(), "SUDO -n /usr/local/bin/stack rebuild app\n")
+        self.assertIn("GUARD --", get(self.e.guard_log))                  # under the host's wrapper
+        self.assertEqual(len([l for l in self.e.log_lines() if "\tbox1\trun\t" in l and "exact line" in l]), 1)
+        os.unlink(self.e.ssh_log)
+        for other in (line + " other", line + "; id", line + " && id", "sudo -n /usr/local/bin/stack rebuild bpp",
+                      "sudo  -n /usr/local/bin/stack rebuild app", "sudo -n /usr/local/bin/stack check app"):
+            with self.subTest(other=other):
+                code, _, err = self.e.client(self.e.w2, "-n", "box1", other)   # not the line: held, as before
+                self.assertEqual(code, 76, err)
+                self.assertIn("privilege", err)
+        code, _, err = self.e.client(self.e.w2, "-n", "srv1", line)       # not one of its hosts: held
+        self.assertEqual(code, 76, err)
+        code, _, err = self.e.client(self.e.w2, "-n", "srv4", line)       # a held host holds it too
+        self.assertEqual(code, 76, err)
+        self.assertIn("held host", err)
+        code, _, err = self.e.client(self.e.w2, "-n", "mac", line)        # never on the Mac
+        self.assertEqual(code, 76, err)
+        kit = json.loads(get(self.e.kit))
+        kit["grants"]["w1"]["box1"] = "read"
+        put(self.e.kit, json.dumps(kit))
+        code, _, err = self.e.client(self.e.w1, "-n", "box1", line)       # another worker, a read grant: refused
+        self.assertEqual(code, 126, err)
         self.assertFalse(os.path.exists(self.e.ssh_log))                  # none of these reached a server
 
     def test_one_bridge_per_log_folder(self):

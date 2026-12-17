@@ -86,6 +86,7 @@ PREFIXES = {"env", "nice", "ionice", "stdbuf", "time", "command", "builtin", "ex
             "chrt", "taskset", "timeout", "xargs"}
 DELETE = {"rm", "rmdir", "unlink", "shred", "truncate", "srm", "wipe"}
 PRIVILEGE = {"sudo", "su", "doas", "pkexec", "runuser"}
+EXACT_LINE_RE = re.compile(r"^[A-Za-z0-9_./=-]+( [A-Za-z0-9_./=-]+)*$")   # an exact_run line: plain words, nothing a shell reads
 SEND = {"mail", "mailx", "sendmail", "msmtp", "mutt", "osascript", "nc", "ncat", "netcat", "socat", "telnet"}
 BACKGROUND = {"nohup", "setsid", "disown"}
 DETACHERS = {"at", "batch", "systemd-run", "daemonize", "start-stop-daemon"}
@@ -1015,6 +1016,19 @@ class Bridge:
         # JSON-RPC reads of the host's own node (owner, 16 Dec 2026, item 120): remote.toml names where a curl that
         # posts only RPC_READ_METHODS to http://127.0.0.1:<port> runs without his OK, as a read (no shell)
         self.rpc_read_hosts = set(c.get("rpc_read_hosts", []))
+        # Exact lines that run without the owner's OK (owner, 17 Dec 2026: a container rebuild whose sudo rule on the
+        # host allows exactly that line): worker, remote.toml names, one command matched as a whole string. Plain words
+        # only, so the shell can add nothing; a run grant on the host is still needed; held_hosts still wins.
+        self.exact_runs = {}
+        for e in c.get("exact_run", []):
+            w, hosts, line = e.get("worker"), e.get("hosts"), e.get("command")
+            if (not isinstance(w, str) or not w or not isinstance(hosts, list) or not hosts
+                    or not all(isinstance(x, str) and x for x in hosts)
+                    or not isinstance(line, str) or not EXACT_LINE_RE.match(line)):
+                raise SystemExit(f"{cfg_path}: exact_run: worker, hosts and one command of plain words expected "
+                                 f"(letters, digits, _ . / = - and single spaces): {e!r}")
+            for x in hosts:
+                self.exact_runs.setdefault((w, x), set()).add(line)
         # Named pushes of a repository above the worker's folder (7 Dec: one worker pushes the shared repository for
         # the workers nested in it): worker -> [{repo, url, branches}]. Only that repository (named with -C), only that
         # URL, only those branches; no tags, no force. A read or run grant on the URL's host is needed too.
@@ -1607,8 +1621,14 @@ class Bridge:
             self.to_owner(sp, rid, worker, host, mode, check, meta, cmd, data, start,
                           Refused("held host", f"every command on {h['name']} waits for the owner's OK"))
             return
+        exact = (approved_by is None and mode == "run" and not h["local"]
+                 and cmd.strip() in self.exact_runs.get((worker, h["name"]), ()))
+        if exact:
+            check = f"{check}; exact line"
         rpc = rpc_why = None
-        if approved_by is None and not h["local"] and h["name"] in self.rpc_read_hosts:
+        if exact:
+            pass                                  # the owner's exact line: no other check, no hold
+        elif approved_by is None and not h["local"] and h["name"] in self.rpc_read_hosts:
             try:
                 rpc = parse_rpc_read(cmd)
             except Refused as e:
@@ -1626,7 +1646,7 @@ class Bridge:
                 argv_read = check_read(cmd)
             except Refused as e:
                 raise Refused(e.rule, f"{e.why} ({only_read})" if only_read else e.why)
-        elif approved_by is None:
+        elif approved_by is None and not exact:
             try:
                 check_run(cmd, holds=self.holds.for_host(h["name"]))
             except Refused as e:
@@ -2513,7 +2533,10 @@ def main():
                           "held_hosts_not_in_remote_toml": sorted(b.held_hosts - set(hosts)),
                           "rpc_read_hosts": sorted(b.rpc_read_hosts),
                           "rpc_read_methods": sorted(RPC_READ_METHODS),
-                          "rpc_read_hosts_not_in_remote_toml": sorted(b.rpc_read_hosts - set(hosts))}, indent=1))
+                          "rpc_read_hosts_not_in_remote_toml": sorted(b.rpc_read_hosts - set(hosts)),
+                          "exact_run": {f"{w} on {x}": sorted(ls) for (w, x), ls in sorted(b.exact_runs.items())},
+                          "exact_run_hosts_not_in_remote_toml": sorted({x for _, x in b.exact_runs} - set(hosts))},
+                         indent=1))
         sys.exit(1 if err else 0)
     else:
         b.serve(once=a.once)
