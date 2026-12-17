@@ -270,6 +270,54 @@ class Transfer(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("two 'file' lines", err)
 
+    def test_a_root_line_allows_one_more_destination_folder(self):
+        """18 Dec (Decision 97: the archive route's Mac folder moves into a robots' folder): a `root ~/FOLDER` line lets a
+        source that is not add-only land under that folder, and nowhere else; bad root lines stop every pull."""
+        base = ("pull archive box-index tessonec@100.64.0.2 ~/.ssh/archive-box ~/Work/transfer/archive/in/box-index\n"
+                "file archive box-index box.sqlite\n")
+        self.write_routes(base)
+        code, _, err = self.run_it("pull", "archive", "box-index", "-n")
+        self.assertEqual(code, 2)
+        self.assertIn("only for a source with a keep line", err)
+        self.write_routes(base + "root ~/Work/transfer   # the owner's folder\n")
+        code, _, err = self.run_it("pull", "archive", "box-index", "-n")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.sent()[-2:], ["tessonec@100.64.0.2:box.sqlite",
+                                            os.path.join(self.home, "Work", "transfer", "archive", "in", "box-index") + "/"])
+        self.assertIn("--partial", self.sent())                                 # not add only: an index is replaced
+        code, out, _ = self.run_it("list")
+        self.assertIn("root       ~/Work/transfer", out)
+        for root in ("~/Work/transfer/", "~/Work"):                             # a trailing / or a parent folder
+            with self.subTest(root=root):
+                self.write_routes(base + f"root {root}\n")
+                code, _, err = self.run_it("pull", "archive", "box-index", "-n")
+                self.assertEqual(code, 0, err)
+        cases = [
+            ("root ~/Work/other\n", "only for a source with a keep line"),     # a root elsewhere does not count
+            ("root ~/Work/transfer/archive/in/box-index\n", "only for a source with a keep line"),   # DEST is not under it
+            ("root ~/.ssh\n", "not starting with a dot"),
+            ("root /tmp\n", "written ~/FOLDER"),
+            ("root ~/\n", "written ~/FOLDER"),
+            ("root ~/Work/../.ssh\n", "no . or .."),
+            ("root ~//Work\n", "no //"),
+            ("root ~/Work extra\n", "just 'root ~/FOLDER'"),
+            ("root\n", "just 'root ~/FOLDER'"),
+        ]
+        for extra, why in cases:
+            with self.subTest(extra=extra):
+                if os.path.exists(self.args):
+                    os.remove(self.args)
+                self.write_routes(base + extra)
+                code, _, err = self.run_it("pull", "archive", "box-index", "-n")
+                self.assertEqual(code, 2, err)
+                self.assertIn(why, err)
+                self.assertFalse(os.path.exists(self.args), "rsync ran")
+        self.write_routes("pull archive x tessonec@100.64.0.2 ~/.ssh/archive-box ~/Work/transfer/../../.ssh\n"
+                          "root ~/Work/transfer\n")
+        code, _, err = self.run_it("pull", "archive", "x", "-n")
+        self.assertEqual(code, 2)
+        self.assertIn("no . or ..", err)
+
     def test_keep_adds_only_and_may_land_in_a_named_home_folder(self):
         """17 Dec (a photo batch box to box): a keep source never touches a file that is there (--ignore-existing), keeps
         a cut file aside (--partial-dir, not --partial), and may land outside ~/Transfer and ~/Archive, in a home folder

@@ -28,11 +28,14 @@
 #                                                    differs (--ignore-existing); a cut copy waits in .cjt-transfer-partial/
 #                                                    (--partial-dir), never as a short file under its own name. With it,
 #                                                    DEST may be any folder in the home that does not start with a dot.
+#   root    ~/FOLDER                                 one more folder of this machine that DESTs may be under, besides
+#                                                    ~/Transfer/ and ~/Archive/ (a folder in the home, not starting
+#                                                    with a dot; e.g. where the route's owner works)
 #
 # DEST is the rest of the pull line, so it may hold single spaces (e.g. a folder named "photos (2026)").
 # The other side locks each key to one folder (authorized_keys: from=<this address>, command="rrsync -ro <folder>"),
 # so the remote path is always that folder. Fixed flags, never --delete or anything else that removes files; the
-# destination is under ~/Transfer/ or ~/Archive/ (or, for a keep source, elsewhere in the home). Sums are checked
+# destination is under ~/Transfer/, ~/Archive/ or a root line's folder (or, for a keep source, elsewhere in the home). Sums are checked
 # afterwards by the route's owner, by script.
 # POSIX sh (BusyBox on the NAS boxes). No host names here: they live only in each machine's routes file.
 set -u
@@ -85,6 +88,7 @@ list)
   entries limit | awk '{ printf "%-10s %-16s at most %s KiB/s\n", $2, $3, $4 }'
   entries lan | awk '{ printf "%-10s %-16s local %s first\n", $2, $3, $4 }'
   entries file | awk '{ printf "%-10s %-16s only the file %s\n", $2, $3, $4 }'
+  entries root | awk '{ printf "root       %s (destinations may be under it)\n", $2 }'
   exit 0 ;;
 home)
   [ $# -eq 3 ] || die "usage: cjt-transfer home ROUTE SOURCE"
@@ -144,11 +148,26 @@ pull)
   case $dest in "~/"*) dest=$HOME/${dest#"~/"} ;; esac
   case $remote in *@*) ;; *) die "route '$route': the source must be USER@ADDRESS" ;; esac
   case $remote in *:* | *" "* | -*) die "route '$route': a plain USER@ADDRESS (the folder is the other side's lock)" ;; esac
+  # root lines: more folders of this machine a destination may be under (no spaces; checked like a destination)
+  [ "$(entries root | awk 'NF != 2' | wc -l)" -eq 0 ] || die "a root line is just 'root ~/FOLDER'"
+  inroot=0
+  set -f
+  for r in $(entries root | awk '{ print $2 }'); do
+    case $r in
+      "~/"[!.]*) ;;
+      *) die "a root is a folder in the home, written ~/FOLDER, not starting with a dot: $r" ;;
+    esac
+    r=$HOME/${r#"~/"}
+    r=${r%/}
+    case $r/ in */../* | */./* | *//*) die "a root has no . or .. and no //: $r" ;; esac
+    case $dest in "$r"/?*) inroot=1 ;; esac
+  done
+  set +f
   case $dest in
     "$HOME"/Transfer/?* | "$HOME"/Archive/?*) ;;
-    "$HOME"/[!.]?*) [ "$keep" -eq 1 ] ||
-      die "route '$route': outside ~/Transfer/ and ~/Archive/ only for a source with a keep line (add only) ($dest)" ;;
-    *) die "route '$route': the destination must be under ~/Transfer/ or ~/Archive/ ($dest)" ;;
+    "$HOME"/[!.]?*) [ "$inroot" -eq 1 ] || [ "$keep" -eq 1 ] ||
+      die "route '$route': outside ~/Transfer/, ~/Archive/ and roots only for a source with a keep line (add only) ($dest)" ;;
+    *) die "route '$route': the destination must be under ~/Transfer/ or ~/Archive/ or a root line ($dest)" ;;
   esac
   case /$dest/ in */../* | */./*) die "route '$route': no . or .. in the destination" ;; esac
   [ -r "$key" ] || die "route '$route': no key file $key"
